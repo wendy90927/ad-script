@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Shared schemas, dual-track helpers, timecode utilities, and parsers for create-audio-description."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+SCRIPT_HEADERS = ["开始时间", "结束时间", "口述文案"]
+LEGACY_SCRIPT_HEADERS = ["编号", "开始时间", "结束时间", "精确时长", "口述文案"]
+
+EXCEPTION_HEADERS = [
+    "例外编号",
+    "口述开始时间",
+    "例外类型",
+    "真实画面开始",
+    "真实画面结束",
+    "合法空档开始",
+    "偏移毫秒",
+    "批准来源",
+    "理由与画面证据",
+    "复核结论",
+]
+
+SOUND_HEADERS = [
+    "声音事件编号",
+    "开始时间",
+    "结束时间",
+    "可听事件",
+    "仅凭原声能否唯一理解",
+    "连续画面证据",
+    "需补足的视觉关系",
+    "必需文案片段",
+    "成稿覆盖时间点",
+    "处理结论",
+    "复核结论",
+]
+
+REVISION_CHANGE_HEADERS = [
+    "变更编号",
+    "变更类型",
+    "区间开始",
+    "区间结束",
+    "旧基线时间范围",
+    "新候选时间点",
+    "变更内容与画面证据",
+    "原稿未录或变更理由",
+    "用户批准",
+    "复核结论",
+]
+
+READING_HEADERS = [
+    "试读编号",
+    "口述开始时间",
+    "实测方式",
+    "实测开始时间",
+    "实测完成时间",
+    "备注",
+    "复核结论",
+]
+
+ACCEPTANCE_HEADERS = [
+    "接受记录编号",
+    "候选工作表SHA256",
+    "接受状态",
+    "接受来源",
+    "接受时间",
+    "接受范围",
+    "指定正式输出目录",
+    "复核结论",
+]
+
+TIMECODE_RE = re.compile(r"^(\d{2,}):(\d{2}):(\d{2})\.(\d{3})$")
+TIMECODE_FIND_RE = re.compile(r"\d{2,}:\d{2}:\d{2}\.\d{3}")
+SRT_RANGE_RE = re.compile(
+    r"^(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})\s+-->\s+"
+    r"(\d{2,}):(\d{2}):(\d{2})[,.](\d{3})$"
+)
+ID_RE = re.compile(r"^AD_(\d{4,})$")
+EXC_ID_RE = re.compile(r"^EXC_(\d{4,})$")
+SND_ID_RE = re.compile(r"^SND_(\d{4,})$")
+CHG_ID_RE = re.compile(r"^CHG_(\d{4,})$")
+READ_ID_RE = re.compile(r"^READ_(\d{4,})$")
+ACCEPT_ID_RE = re.compile(r"^ACCEPT_(\d{4,})$")
+LRC_LINE_RE = re.compile(r"^\[(\d+):(\d{2})\.(\d{2,3})\](.*)$")
+FORBIDDEN_LABEL_RE = re.compile(
+    r"^\s*(?:(?:口述|描述|字幕|旁白|画面|音效|歌声|对白)\s*[:：]|"
+    r"\[(?:口述|描述|字幕|旁白|画面|音效|歌声|对白)\]|"
+    r"【(?:口述|描述|字幕|旁白|画面|音效|歌声|对白)】)"
+)
+STYLE_TAG_RE = re.compile(r"\{\\[^}]*\}|</?[a-zA-Z][^>]*>")
+
+VALID_END_PUNCTUATION = set("。！？!?…\"'”’」』）)》】—.")
+
+SOUND_RELATIONS = {
+    "主体",
+    "原因",
+    "对象",
+    "即时结果",
+    "最终状态或去向",
+    "反应",
+    "空间位置",
+    "支撑面",
+    "行动肢体或工具",
+    "接触部位",
+    "动作与受力方向",
+    "画面文字",
+}
+
+EXCEPTION_TYPES = {"获批提前", "获批延后补述", "获批语音轻压对白", "获批超长画面"}
+REVISION_CHANGE_TYPES = {"改写", "拆分", "合并", "新增", "删除"}
+MEASURED_READING_METHODS = {"人工秒表实测", "指定配音者实测", "项目TTS实测"}
+
+GENRE_PRESETS = {
+    "drama": {
+        "name": "剧情片／剧集",
+        "focus": "对白较密；优先主角核心动作、人物关系与微表情、进出切换；旁人反应来不及可让位；对白前口述自然交代非在场说话人。",
+    },
+    "animation": {
+        "name": "动画／喜剧",
+        "focus": "对白少、视觉动作密集；按单个视觉节拍拆条保持高密度；严核支撑面、双手对应、接触部位、推拉受力与视觉笑料语义闭合。",
+    },
+    "documentary": {
+        "name": "纪录片／科教",
+        "focus": "旁白与信息文字密集；优先画面文字、地名时间卡、数据图表、操作步骤与前后因果，不重复旁白已完整说明的解说内容。",
+    },
+}
+
+DEFAULT_READING_BUFFER_MS = 200
+DEFAULT_LONG_GAP_MS = 3000
+DEFAULT_LONG_CUE_WARNING_MS = 8000
+DEFAULT_LONG_CUE_MAX_MS = 12000
+DEFAULT_MAX_SYNC_ADVANCE_MS = 500
+DEFAULT_DIALOGUE_GUARD_MS = 150
+DEFAULT_SHORT_WINDOW_MS = 1200
+DEFAULT_SHORT_DIALOGUE_MS = 800
+
+
+@dataclass(frozen=True)
+class Entry:
+    row: int
+    clip_id: str
+    start_text: str
+    end_text: str
+    start_ms: int
+    end_ms: int
+    duration_ms: int
+    text: str
+
+
+@dataclass(frozen=True)
+class Subtitle:
+    start_ms: int
+    end_ms: int
+    text: str
+
+
+def timecode_to_ms(value: str) -> int:
+    match = TIMECODE_RE.fullmatch(value.strip())
+    if not match:
+        raise ValueError("时间码必须使用 HH:MM:SS.mmm")
+    hours, minutes, seconds, milliseconds = map(int, match.groups())
+    if minutes >= 60 or seconds >= 60:
+        raise ValueError("分钟和秒必须小于 60")
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + milliseconds
+
+
+def valid_timecode(value: str) -> bool:
+    try:
+        timecode_to_ms(value)
+        return True
+    except ValueError:
+        return False
+
+
+def ms_to_timecode(value: int) -> str:
+    if value < 0:
+        raise ValueError("毫秒数不能为负")
+    hours, remainder = divmod(value, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, milliseconds = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
+
+
+def ms_to_srt(value: int) -> str:
+    return ms_to_timecode(value).replace(".", ",")
+
+
+def ms_to_lrc(value: int, digits: int = 3) -> str:
+    if digits == 2:
+        units = value // 10
+        total_seconds, fraction = divmod(units, 100)
+    else:
+        total_seconds, fraction = divmod(value, 1000)
+    minutes, seconds = divmod(total_seconds, 60)
+    return f"[{minutes:02d}:{seconds:02d}.{fraction:0{digits}d}]"
+
+
+def extract_timecode_refs(text: str) -> list[str]:
+    return TIMECODE_FIND_RE.findall(text)
+
+
+def identity(item: Entry | Subtitle) -> tuple[int, int, str]:
+    return (item.start_ms, item.end_ms, item.text)
+
+
+def reading_units(text: str) -> int:
+    """Count conservative spoken units: strip SRT/ASS style tags, count every Unicode letter or digit once."""
+    cleaned = STYLE_TAG_RE.sub("", text)
+    return sum(1 for char in cleaned if char.isalnum())
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest().upper()
+
+
+def write_csv_rows(path: Path, headers: list[str], rows: list[list[Any]] | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle, lineterminator="\r\n")
+        writer.writerow(headers)
+        if rows:
+            writer.writerows(rows)
+
+
+def load_srt(path: Path, label: str = "原字幕") -> list[Subtitle]:
+    if not path.is_file():
+        raise ValueError(f"找不到{label}：{path}")
+    raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        raise ValueError(f"{label}为空：{path}")
+    result: list[Subtitle] = []
+    for block_number, block in enumerate(re.split(r"\n{2,}", raw), 1):
+        lines = block.splitlines()
+        if len(lines) < 3 or not lines[0].strip().isdigit():
+            raise ValueError(f"{label}第 {block_number} 块格式错误")
+        match = SRT_RANGE_RE.fullmatch(lines[1].strip())
+        if not match:
+            raise ValueError(f"{label}第 {block_number} 块时间轴错误")
+        values = match.groups()
+        start_ms = ((int(values[0]) * 60 + int(values[1])) * 60 + int(values[2])) * 1000 + int(values[3])
+        end_ms = ((int(values[4]) * 60 + int(values[5])) * 60 + int(values[6])) * 1000 + int(values[7])
+        if end_ms <= start_ms:
+            raise ValueError(f"{label}第 {block_number} 块持续时间无效")
+        result.append(Subtitle(start_ms, end_ms, "\n".join(lines[2:])))
+    return result
+
+
+def load_working_csv(path: Path) -> tuple[list[Entry], list[str]]:
+    """Load 3-column pure-description CSV (auto-generates ID/duration) or legacy 5-column CSV."""
+    if not path.is_file():
+        return [], [f"找不到输入文件：{path}"]
+    entries: list[Entry] = []
+    errors: list[str] = []
+    try:
+        source = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        return [], ["输入 CSV 必须使用 UTF-8 编码"]
+    reader = csv.DictReader(io.StringIO(source, newline=""))
+    is_legacy = reader.fieldnames == LEGACY_SCRIPT_HEADERS
+    if reader.fieldnames != SCRIPT_HEADERS and not is_legacy:
+        return [], [
+            f"表头须为：{','.join(SCRIPT_HEADERS)}（亦兼容旧五列格式：{','.join(LEGACY_SCRIPT_HEADERS)}）"
+        ]
+
+    for index, row in enumerate(reader, 1):
+        row_number = index + 1
+        start_text = (row["开始时间"] or "").strip()
+        end_text = (row["结束时间"] or "").strip()
+        spoken_text = (row["口述文案"] or "").replace("\r\n", "\n").replace("\r", "\n")
+
+        try:
+            start_ms = timecode_to_ms(start_text)
+        except ValueError as error:
+            errors.append(f"第 {row_number} 行开始时间：{error}")
+            start_ms = -1
+        try:
+            end_ms = timecode_to_ms(end_text)
+        except ValueError as error:
+            errors.append(f"第 {row_number} 行结束时间：{error}")
+            end_ms = -1
+
+        if is_legacy:
+            clip_id = (row["编号"] or "").strip()
+            if not ID_RE.fullmatch(clip_id):
+                errors.append(f"第 {row_number} 行：编号必须使用 AD_0001 格式")
+            duration_text = (row["精确时长"] or "").strip()
+            try:
+                duration_ms = int(duration_text)
+                if duration_ms <= 0:
+                    raise ValueError
+            except ValueError:
+                errors.append(f"第 {row_number} 行：精确时长必须为正整数毫秒")
+                duration_ms = -1
+            if start_ms >= 0 and end_ms >= 0 and end_ms > start_ms and duration_ms >= 0:
+                if end_ms - start_ms != duration_ms:
+                    errors.append(f"第 {row_number} 行：精确时长应为 {end_ms - start_ms}，当前为 {duration_ms}")
+        else:
+            clip_id = f"AD_{index:04d}"
+            duration_ms = (end_ms - start_ms) if (start_ms >= 0 and end_ms > start_ms) else -1
+
+        if not spoken_text.strip():
+            errors.append(f"第 {row_number} 行：口述文案不能为空")
+        if start_ms >= 0 and end_ms >= 0 and end_ms <= start_ms:
+            errors.append(f"第 {row_number} 行：结束时间必须晚于开始时间")
+
+        entries.append(
+            Entry(row_number, clip_id, start_text, end_text, start_ms, end_ms, duration_ms, spoken_text)
+        )
+
+    if not entries:
+        errors.append("输入 CSV 没有任何条目")
+
+    seen_starts: set[int] = set()
+    previous: Entry | None = None
+    for entry in entries:
+        if entry.start_ms >= 0:
+            if entry.start_ms in seen_starts:
+                errors.append(f"第 {entry.row} 行：开始时间 {entry.start_text} 重复（两条口述不能同一毫秒开始）")
+            seen_starts.add(entry.start_ms)
+        if previous and entry.start_ms >= 0 and previous.start_ms >= 0:
+            if entry.start_ms < previous.start_ms:
+                errors.append(f"第 {entry.row} 行：条目未按开始时间升序排列")
+        previous = entry
+    return entries, errors
+
+
+def load_project_config(config_path: Path) -> dict[str, Any]:
+    if not config_path.is_file():
+        raise ValueError(f"找不到项目配置文件：{config_path}")
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"项目配置 JSON 无效：{error}") from error
+    if not isinstance(data, dict):
+        raise ValueError("项目配置 JSON 顶层必须是对象")
+    return data
+
+
+def resolve_project_path(project_dir: Path, raw: str | None) -> Path | None:
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    return (project_dir / candidate).resolve(strict=False)
