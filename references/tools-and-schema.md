@@ -14,19 +14,19 @@ python scripts/inspect_media.py <原片路径> [--raw]
 
 ### 1.2 初始化双轨项目：`init_project.py`
 ```powershell
-# 全片新制（省略 --workspace-root 默认建在原片目录内并开启原片旁同名 SRT 自动同步；外语片加 --source-language non-zh；只要 SRT 可加 --no-lrc）
-python scripts/init_project.py <原片> [--workspace-root <根目录>] --program-end HH:MM:SS.mmm --genre drama --source-language non-zh [--dialogue-srt <原字幕.srt>]
+# 全片新制（省略 --workspace-root 默认建在原片目录内并开启原片旁同名 SRT 自动同步；纯外语片用 non-zh，中外混语片用 mixed 并可传 --foreign-dialogue-srt；只要 SRT 可加 --no-lrc）
+python scripts/init_project.py <原片> [--workspace-root <根目录>] --program-end HH:MM:SS.mmm --genre drama --source-language zh|non-zh|mixed [--dialogue-srt <全片对白.srt>] [--foreign-dialogue-srt <外文译文.srt>]
 
 # 全片修订（revision）或局部精修（patch）——自动剔除对白并预填纯口述轨
 python scripts/init_project.py <原片> [--workspace-root <根目录>] --program-end HH:MM:SS.mmm --project-mode patch --baseline-srt <只读基线.srt> [--dialogue-srt <对白.srt>]
 ```
-省略 `--workspace-root` 时，项目直接建在 `<原片目录>/<片名或简写>口述影像工程/<集数或原片名>/`（例如 `苦尽柑来口述影像工程/02/`；片名较长时传 `--engineering-dir <简写>口述影像工程`），自动把原片旁原有同名字幕校验后收进 `<项目目录>/原始字幕/` 永久只读留底（导入 `草稿/基线/核准对白字幕.srt` 时默认自动清理常见下载站推广广告，可用 `--no-clean-subtitle-ads` 关闭），并在 `项目配置.json` 中默认开启 `sync_candidate_to_source_dir` 与 `sync_delivery_to_source_dir`（可用 `--no-sync-to-source-dir` 关闭）。
+省略 `--workspace-root` 时，项目直接建在 `<原片目录>/<片名或简写>口述影像工程/<集数或原片名>/`（例如 `示例剧集口述影像工程/02/`；片名较长时传 `--engineering-dir <简写>口述影像工程`），自动把原片旁原有同名字幕校验后收进 `<项目目录>/原始字幕/` 永久只读留底（导入 `草稿/基线/核准对白字幕.srt` 时默认自动清理常见下载站推广广告，可用 `--no-clean-subtitle-ads` 关闭），并在 `项目配置.json` 中默认开启 `sync_candidate_to_source_dir` 与 `sync_delivery_to_source_dir`（可用 `--no-sync-to-source-dir` 关闭）。
 
 ### 1.3 生成空档地图：`build_slot_map.py`
 ```powershell
 python scripts/build_slot_map.py --project-dir <片名-口述影像> -o <草稿/临时证据/空档地图.md>
 ```
-按对白字幕自动列出全片所有可用无对白空档（起止时间、时长、前后紧邻台词原文），同时预警 `< 800ms` 极短对白字幕（防一闪而过漏读）。
+按对白字幕自动列出全片所有可用无对白空档（起止时间、时长、**篇幅节奏提示**与前后紧邻台词原文），同时预警 `< 800ms` 极短对白字幕（防一闪而过漏读）。
 
 ### 1.4 抽取带时间码联系表：`extract_contact_sheet.py`
 ```powershell
@@ -55,15 +55,15 @@ python scripts/srt_to_csv.py <混合或纯口述.srt> -o <输出.csv> [--exclude
 
 ### 1.7 自动体检清单（只读）：`lint_script.py`
 ```powershell
-python scripts/lint_script.py --project-dir <片名-口述影像> [--names 角色甲,角色乙]
+python scripts/lint_script.py --project-dir <片名-口述影像> [--names 角色甲,角色乙] [--ref-cps 6.0] [--long-units 26] [--max-clauses 3]
 ```
-只体检纯画面口述轨（无对白噪音），输出 10 类人工复核清单：心理词、转场／取景框词、中文“他／她／它”同句多代词与连用、极短窗口、**疑似暗空白（读完余空 >=3s）**、防读屏重读间距、**疑似语音轻压对白**、极短对白字幕、高密度 Top-N、角色点名索引。所有密度提示绝不作为删减核心信息的硬门槛。
+只体检纯画面口述轨（无对白噪音），输出 12 类只读复核与无损瘦身清单：心理词、转场／取景框词、中文“他／她／它”同句多代词／连用／对白后首条代词、**超长句／多分句瘦身候选（默认 `>=26` 单位或 `>=3` 个分句）**、**常见注水套话提醒**、极短窗口、**疑似暗空白（读完余空 >=3s）**、防读屏重读间距、**疑似读不完／撞下一条口述或轻压下句对白（计入句内标点停顿，默认按 `6.0` 字/秒参考节奏估算）**、极短对白字幕、高密度 Top-N、角色点名索引。所有篇幅与密度提示绝不作为删减核心信息的硬门槛。
 
 ### 1.8 校验与混轨导出候选：`validate_and_export.py`
 ```powershell
-python scripts/validate_and_export.py --project-dir <片名-口述影像> [--no-lrc] [--sync-to-source-dir]
+python scripts/validate_and_export.py --project-dir <片名-口述影像> [--export-dialogue-srt <外文对白字幕.srt>] [--no-lrc] [--sync-to-source-dir]
 ```
-自动读取 `草稿/项目配置.json`，执行纯口述轨校验、SRT 显示零重叠校验、例外／原声／Diff 保真校验，按开关自动把核准对白轨与口述轨混轨导出 `<片名>_口述影像.srt`（与可选 `.lrc`），并回读验证 UTF-8 BOM 一致性。若用户授权每次导出均同步放到原片目录，可加 `--sync-to-source-dir` 或在 `项目配置.json` 中设置 `"sync_candidate_to_source_dir": true`（以与原片完全一致的文件名 `<原片名>.srt` 写入原片旁，不带 `_口述影像` 后缀，覆盖前自动备份旧版至 `草稿/历史备份/`）。
+自动读取 `草稿/项目配置.json`，执行纯口述轨校验、SRT 显示零重叠校验（针对全片中文+外文对白避让）、例外／原声／Diff 保真校验，按语言开关自动混轨导出 `<片名>_口述影像.srt`（`zh` 仅导纯口述，`non-zh` 混入全量核准对白，`mixed` 仅选择性混入 `外文对白字幕.srt`），并回读验证 UTF-8 BOM 一致性。若用户授权每次导出均同步放到原片目录，可加 `--sync-to-source-dir` 或在 `项目配置.json` 中设置 `"sync_candidate_to_source_dir": true`（以与原片完全一致的文件名 `<原片名>.srt` 写入原片旁，不带 `_口述影像` 后缀，覆盖前自动备份旧版至 `草稿/历史备份/`）。
 
 ### 1.9 一键安全晋升正式版：`promote.py`
 ```powershell

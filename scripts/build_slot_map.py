@@ -13,11 +13,20 @@ from _common import (  # noqa: E402
     Subtitle,
     load_project_config,
     load_srt,
+    merge_dialogue_tracks,
     ms_to_timecode,
     resolve_project_path,
     timecode_to_ms,
     write_csv_rows,
 )
+
+
+def slot_pacing_hint(duration_ms: int) -> str:
+    if duration_ms < 1800:
+        return "极短·单动作短句"
+    if duration_ms < 3500:
+        return "常规·单节拍精简"
+    return "较长·按拍拆条/可留白"
 
 
 def compute_slots(
@@ -55,6 +64,7 @@ def main() -> int:
     args = parser.parse_args()
 
     dialogue_srt = args.dialogue_srt
+    export_dialogue_srt: Path | None = None
     program_end_str = args.program_end
     if args.project_dir is not None:
         try:
@@ -65,6 +75,8 @@ def main() -> int:
         root = args.project_dir.expanduser().resolve(strict=False)
         if dialogue_srt is None and config.get("dialogue_srt"):
             dialogue_srt = resolve_project_path(root, str(config["dialogue_srt"]))
+        if config.get("export_dialogue_srt"):
+            export_dialogue_srt = resolve_project_path(root, str(config["export_dialogue_srt"]))
         if program_end_str is None:
             program_end_str = config.get("program_end")
 
@@ -75,7 +87,13 @@ def main() -> int:
         program_end = timecode_to_ms(str(program_end_str))
         if program_end <= 0:
             raise ValueError("节目终点必须大于 00:00:00.000")
-        dialogue = load_srt(dialogue_srt, "对白字幕") if dialogue_srt else []
+        base_dialogue = load_srt(dialogue_srt, "对白字幕") if dialogue_srt else None
+        extra_dialogue = (
+            load_srt(export_dialogue_srt, "外文对白字幕", allow_empty=True)
+            if export_dialogue_srt is not None
+            else None
+        )
+        dialogue = merge_dialogue_tracks(base_dialogue, extra_dialogue) or []
     except (OSError, UnicodeError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
@@ -84,13 +102,14 @@ def main() -> int:
     short_subs = [d for d in dialogue if (d.end_ms - d.start_ms) < args.short_dialogue_ms]
 
     if args.format == "csv":
-        headers = ["空档序号", "空档开始", "空档结束", "可用时长秒", "前一句对白", "后一句对白"]
+        headers = ["空档序号", "空档开始", "空档结束", "可用时长秒", "篇幅提示", "前一句对白", "后一句对白"]
         rows = [
             [
                 f"SLOT_{idx:04d}",
                 ms_to_timecode(s),
                 ms_to_timecode(e),
                 f"{(e - s) / 1000:.3f}",
+                slot_pacing_hint(e - s),
                 prev_t,
                 next_t,
             ]
@@ -113,14 +132,15 @@ def main() -> int:
         f"- 节目终点：`{ms_to_timecode(program_end)}`",
         f"- 对白条目：{len(dialogue)} 条 | 可用空档（>={args.min_slot_ms}ms）：{len(slots)} 处",
         "",
-        "| 序号 | 空档起止 | 时长 | 前一句对白 | 后一句对白 |",
-        "| --- | --- | --- | --- | --- |",
+        "| 序号 | 空档起止 | 时长 | 篇幅提示 | 前一句对白 | 后一句对白 |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for idx, (s, e, prev_t, next_t) in enumerate(slots, 1):
         p_clean = prev_t.replace("|", "｜")[:24]
         n_clean = next_t.replace("|", "｜")[:24]
         lines.append(
-            f"| {idx:03d} | `{ms_to_timecode(s)}` – `{ms_to_timecode(e)}` | {(e - s) / 1000:.2f}s | {p_clean} | {n_clean} |"
+            f"| {idx:03d} | `{ms_to_timecode(s)}` – `{ms_to_timecode(e)}` | {(e - s) / 1000:.2f}s | "
+            f"{slot_pacing_hint(e - s)} | {p_clean} | {n_clean} |"
         )
 
     lines.extend(["", f"## 极短对白字幕提醒（<{args.short_dialogue_ms}ms，防一闪而过漏读，共 {len(short_subs)} 条）", ""])

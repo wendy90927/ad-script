@@ -141,6 +141,14 @@ DEFAULT_MAX_SYNC_ADVANCE_MS = 500
 DEFAULT_DIALOGUE_GUARD_MS = 150
 DEFAULT_SHORT_WINDOW_MS = 1200
 DEFAULT_SHORT_DIALOGUE_MS = 800
+DEFAULT_LINT_REF_CPS = 6.0
+DEFAULT_LONG_UNITS = 26
+DEFAULT_MAX_CLAUSES = 3
+
+CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！？!?]+")
+MAJOR_PAUSE_CHARS = set("，,；;。！？!?：:")
+MINOR_PAUSE_CHARS = set("、")
+TRAILING_PUNCT_CHARS = "。！？!?…\"'”’」』）)》】—. "
 
 
 @dataclass(frozen=True)
@@ -217,6 +225,31 @@ def reading_units(text: str) -> int:
     return sum(1 for char in cleaned if char.isalnum())
 
 
+def count_clauses(text: str) -> int:
+    """Count spoken clauses separated by major punctuation (excluding enumeration commas)."""
+    cleaned = STYLE_TAG_RE.sub("", text).strip()
+    if not cleaned:
+        return 0
+    parts = [part for part in CLAUSE_SPLIT_RE.split(cleaned) if any(ch.isalnum() for ch in part)]
+    return len(parts)
+
+
+def estimate_spoken_ms(text: str, ref_cps: float = DEFAULT_LINT_REF_CPS) -> int:
+    """Softly estimate spoken duration in ms, accounting for internal punctuation pauses."""
+    if ref_cps <= 0:
+        raise ValueError("参考语速 ref_cps 必须大于 0")
+    cleaned = STYLE_TAG_RE.sub("", text).strip()
+    units = sum(1 for char in cleaned if char.isalnum())
+    if units == 0:
+        return 0
+    body = cleaned.rstrip(TRAILING_PUNCT_CHARS)
+    pause_ms = sum(
+        200 if ch in MAJOR_PAUSE_CHARS else (100 if ch in MINOR_PAUSE_CHARS else 0)
+        for ch in body
+    )
+    return int(round((units / ref_cps) * 1000)) + pause_ms
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -234,11 +267,13 @@ def write_csv_rows(path: Path, headers: list[str], rows: list[list[Any]] | None 
             writer.writerows(rows)
 
 
-def load_srt(path: Path, label: str = "原字幕") -> list[Subtitle]:
+def load_srt(path: Path, label: str = "原字幕", allow_empty: bool = False) -> list[Subtitle]:
     if not path.is_file():
         raise ValueError(f"找不到{label}：{path}")
     raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not raw:
+        if allow_empty:
+            return []
         raise ValueError(f"{label}为空：{path}")
     result: list[Subtitle] = []
     for block_number, block in enumerate(re.split(r"\n{2,}", raw), 1):
@@ -355,3 +390,23 @@ def resolve_project_path(project_dir: Path, raw: str | None) -> Path | None:
     if candidate.is_absolute():
         return candidate
     return (project_dir / candidate).resolve(strict=False)
+
+
+def merge_dialogue_tracks(*tracks: list[Subtitle] | None) -> list[Subtitle] | None:
+    """Merge one or more dialogue tracks for avoidance/linting, deduplicating identical cues."""
+    merged: list[Subtitle] = []
+    seen: set[tuple[int, int, str]] = set()
+    any_present = False
+    for track in tracks:
+        if track is None:
+            continue
+        any_present = True
+        for item in track:
+            key = identity(item)
+            if key not in seen:
+                seen.add(key)
+                merged.append(item)
+    if not any_present:
+        return None
+    merged.sort(key=lambda s: (s.start_ms, s.end_ms))
+    return merged

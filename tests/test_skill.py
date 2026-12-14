@@ -82,6 +82,10 @@ class AudioDescriptionV3Tests(unittest.TestCase):
         for fname, expected in pairs:
             self.assertEqual(template_header(fname), expected, fname)
         self.assertEqual(_common.reading_units(r"{\an8}（1960年3月）"), 7)
+        self.assertEqual(_common.count_clauses("圆点、条纹和方格飞快轮换。"), 1)
+        self.assertEqual(_common.count_clauses("甲进门，乙抬头，丙起身离去。"), 3)
+        # 6 字按 6.0 字/秒 = 1000ms，句内 1 个逗号 +200ms -> 1200ms
+        self.assertEqual(_common.estimate_spoken_ms("甲抬头，乙转身。", ref_cps=6.0), 1200)
 
     def test_dual_track_mix_on_export_and_optional_no_lrc(self) -> None:
         dialogue = self.base / "原对白.srt"
@@ -370,6 +374,9 @@ class AudioDescriptionV3Tests(unittest.TestCase):
         slot_md = slot_out.read_text(encoding="utf-8")
         self.assertIn("妈妈！", slot_md)
         self.assertIn("快过来吃饭。", slot_md)
+        self.assertIn("篇幅提示", slot_md)
+        self.assertIn("常规·单节拍精简", slot_md)
+        self.assertIn("较长·按拍拆条/可留白", slot_md)
 
         # srt_to_csv --exclude-dialogue-srt 提取纯口述
         mixed_srt = self.base / "混合.srt"
@@ -394,14 +401,42 @@ class AudioDescriptionV3Tests(unittest.TestCase):
         self.assertIn("TOTAL_ROWS=2", conv.stdout)
         self.assertIn("EXCLUDED_DIALOGUE_ROWS=1", conv.stdout)
 
-        # lint_script 检出疑似暗空白（2.6s--7.95s 共 5.35s 仅 5 字）、防重读（距 8.0s 仅 50ms）、极短对白（妈妈 500ms）与心理词/多代词
+        # lint_script 检出疑似暗空白（2.6s--7.95s 共 5.35s 仅 5 字）、防重读（距 8.0s 仅 50ms）、极短对白（妈妈 500ms）、对白后首条代词与轻压对白
         lint = self.run_script("lint_script.py", str(pure_csv), "--dialogue-srt", str(dialogue))
         self.assertEqual(lint.returncode, 0, lint.stderr)
         self.assertIn("疑似“暗空白”提醒", lint.stdout)
         self.assertIn("00:00:02.600--00:00:07.950", lint.stdout)
         self.assertIn("距下句对白 50ms", lint.stdout)
         self.assertIn("极短对白字幕提醒", lint.stdout)
-        self.assertIn("疑似语音轻压下句对白提醒", lint.stdout)
+        self.assertIn("疑似语音轻压下句对白", lint.stdout)
+        self.assertIn("[对白后首条代词] [00:00:02.600]", lint.stdout)
+
+        # 无对白模式下也能检出超长句/多分句、注水词、疑似读不完撞下条口述，且章节序号连续不跳号
+        dense_csv = self.base / "无对白超载.csv"
+        write_csv(
+            dense_csv,
+            "script-template.csv",
+            [
+                [
+                    "00:00:01.000",
+                    "00:00:03.500",
+                    "地下室角落的鼠洞口垒着沙袋，立着标牌写着就是这里，小鼠钻进洞口，花猫扑到洞口前张望。",
+                ],
+                ["00:00:03.700", "00:00:05.500", "年轻女子伸手换了台，低头不语。"],
+            ],
+        )
+        lint_nd = self.run_script("lint_script.py", str(dense_csv))
+        self.assertEqual(lint_nd.returncode, 0, lint_nd.stderr)
+        self.assertIn("## 4. 超长句／多分句瘦身候选", lint_nd.stdout)
+        self.assertIn("4分句", lint_nd.stdout)
+        self.assertIn("## 5. 常见注水套话与冗余过程词提醒", lint_nd.stdout)
+        self.assertIn("伸手换", lint_nd.stdout)
+        self.assertIn("低头不语", lint_nd.stdout)
+        self.assertIn("[疑似读不完撞下条口述] [00:00:01.000]", lint_nd.stdout)
+        self.assertIn("## 8. 紧贴下句对白／防读屏重读提醒", lint_nd.stdout)
+        self.assertIn("## 9. 疑似读不完／撞下条口述或语音轻压下句对白提醒", lint_nd.stdout)
+        self.assertIn("## 10. 极短对白字幕提醒", lint_nd.stdout)
+        self.assertIn("## 11. 单位／秒密度最高", lint_nd.stdout)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "环境未安装 ffmpeg/ffprobe")
     def test_media_tools_end_to_end_inspect_contact_sheet_and_audio_radar(self) -> None:
@@ -597,6 +632,108 @@ class AudioDescriptionV3Tests(unittest.TestCase):
         backups = list((proj / "草稿" / "历史备份").glob("02.backup-*.srt"))
         self.assertEqual(len(backups), 1)
         self.assertIn("角色甲推开木门。", backups[0].read_text(encoding="utf-8-sig"))
+
+    def test_mixed_language_avoids_chinese_and_exports_only_foreign_dialogue(self) -> None:
+        full_dialogue = self.base / "全片中英对白.srt"
+        write_srt(
+            full_dialogue,
+            [
+                (2_000, 4_000, "今天天气不错。"),
+                (7_000, 9_000, "很高兴见到你。"),
+            ],
+        )
+        foreign_only = self.base / "仅外文译文.srt"
+        write_srt(foreign_only, [(7_000, 9_000, "很高兴见到你。")])
+
+        init = self.run_script(
+            "init_project.py",
+            str(self.source),
+            "--workspace-root",
+            str(self.workspace),
+            "--title",
+            "混语电影",
+            "--source-language",
+            "mixed",
+            "--dialogue-srt",
+            str(full_dialogue),
+            "--foreign-dialogue-srt",
+            str(foreign_only),
+            "--program-end",
+            "00:00:12.000",
+            "--no-lrc",
+        )
+        self.assertEqual(init.returncode, 0, init.stderr)
+        self.assertIn("FOREIGN_DIALOGUE_SRT=", init.stdout)
+        proj = self.workspace / "混语电影-口述影像"
+        working = proj / "草稿" / "混语电影_画面口述.csv"
+
+        # 1. 空档地图必须同时避开中文对白与外文对白
+        slot_md_path = proj / "草稿" / "临时证据" / "空档地图.md"
+        sm = self.run_script("build_slot_map.py", "--project-dir", str(proj), "-o", str(slot_md_path))
+        self.assertEqual(sm.returncode, 0, sm.stderr)
+        slot_text = slot_md_path.read_text(encoding="utf-8")
+        self.assertIn("今天天气不错。", slot_text)
+        self.assertIn("很高兴见到你。", slot_text)
+
+        # 2. 口述若压到中文对白（尽管中文不导出），仍必须被零重叠门禁拦截
+        write_csv(
+            working,
+            "script-template.csv",
+            [["00:00:01.000", "00:00:02.500", "角色甲推门走进客厅。"]],
+        )
+        ov_zh = self.run_script("validate_and_export.py", "--project-dir", str(proj))
+        self.assertNotEqual(ov_zh.returncode, 0)
+        self.assertIn("SRT 显示时间重叠", ov_zh.stderr)
+
+        # 3. 避开全部对白后导出：SRT 仅包含口述 + 外文译文，不包含中文对白
+        write_csv(
+            working,
+            "script-template.csv",
+            [
+                ["00:00:00.500", "00:00:01.800", "角色甲推门走进客厅。"],
+                ["00:00:04.500", "00:00:06.500", "外国客人在桌边起身握手。"],
+            ],
+        )
+        ok = self.run_script("validate_and_export.py", "--project-dir", str(proj))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("EXPORT_DIALOGUE_MODE=FOREIGN_ONLY", ok.stdout)
+        self.assertIn("DIALOGUE_TRACK=2", ok.stdout)
+        self.assertIn("EXPORT_DIALOGUE_TRACK=1", ok.stdout)
+        self.assertIn("TOTAL_EXPORTED=3", ok.stdout)
+        exported_text = (proj / "草稿" / "候选导出" / "混语电影_口述影像.srt").read_text(encoding="utf-8-sig")
+        self.assertIn("角色甲推门走进客厅。", exported_text)
+        self.assertIn("外国客人在桌边起身握手。", exported_text)
+        self.assertIn("很高兴见到你。", exported_text)
+        self.assertNotIn("今天天气不错。", exported_text)
+
+        # 4. 未预先提供外文对白时，mixed 模式应自动建空白外文轨且可正常导出
+        init_empty = self.run_script(
+            "init_project.py",
+            str(self.source),
+            "--workspace-root",
+            str(self.workspace),
+            "--title",
+            "混语空外文",
+            "--source-language",
+            "mixed",
+            "--dialogue-srt",
+            str(full_dialogue),
+            "--program-end",
+            "00:00:12.000",
+            "--no-lrc",
+        )
+        self.assertEqual(init_empty.returncode, 0, init_empty.stderr)
+        proj2 = self.workspace / "混语空外文-口述影像"
+        self.assertTrue((proj2 / "草稿" / "基线" / "外文对白字幕.srt").is_file())
+        write_csv(
+            proj2 / "草稿" / "混语空外文_画面口述.csv",
+            "script-template.csv",
+            [["00:00:00.500", "00:00:01.800", "角色甲推门走进客厅。"]],
+        )
+        ok2 = self.run_script("validate_and_export.py", "--project-dir", str(proj2))
+        self.assertEqual(ok2.returncode, 0, ok2.stderr)
+        self.assertIn("EXPORT_DIALOGUE_TRACK=0", ok2.stdout)
+        self.assertIn("TOTAL_EXPORTED=1", ok2.stdout)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ from _common import (  # noqa: E402
     load_project_config,
     load_srt,
     load_working_csv,
+    merge_dialogue_tracks,
     ms_to_lrc,
     ms_to_srt,
     ms_to_timecode,
@@ -866,10 +867,15 @@ def merged_gaps(
 
 
 def build_export_track(
-    descriptions: list[Entry], dialogue: list[Subtitle] | None, include_dialogue: bool
+    descriptions: list[Entry],
+    dialogue: list[Subtitle] | None,
+    include_dialogue: bool,
+    export_dialogue: list[Subtitle] | None = None,
 ) -> list[Subtitle]:
     items: list[Subtitle] = [Subtitle(d.start_ms, d.end_ms, d.text) for d in descriptions]
-    if include_dialogue and dialogue:
+    if export_dialogue is not None:
+        items.extend(export_dialogue)
+    elif include_dialogue and dialogue:
         items.extend(dialogue)
     items.sort(key=lambda s: (s.start_ms, s.end_ms))
     return items
@@ -928,7 +934,12 @@ def main() -> int:
     parser.add_argument("--export-basename", help="导出文件名前缀（默认按项目片名）")
     parser.add_argument("--program-end", help="节目硬终点 HH:MM:SS.mmm")
     parser.add_argument("--project-mode", choices=("new", "revision", "patch"))
-    parser.add_argument("--dialogue-srt", type=Path, help="核准对白字幕 SRT（对白轨）")
+    parser.add_argument("--dialogue-srt", type=Path, help="全片核准对白字幕 SRT（用于空档避让与防撞）")
+    parser.add_argument(
+        "--export-dialogue-srt",
+        type=Path,
+        help="中外混语片专用：仅用于导出混轨的外文对白中文字幕 SRT（全量避让仍以 --dialogue-srt 为准）",
+    )
     include_group = parser.add_mutually_exclusive_group()
     include_group.add_argument("--include-dialogue", dest="include_dialogue", action="store_true", default=None)
     include_group.add_argument("--no-include-dialogue", dest="include_dialogue", action="store_false")
@@ -997,6 +1008,7 @@ def main() -> int:
         else bool(config.get("export_lrc", True))
     )
     dialogue_srt = cfg_path(args.dialogue_srt, "dialogue_srt")
+    export_dialogue_srt = cfg_path(args.export_dialogue_srt, "export_dialogue_srt")
     exception_audit = cfg_path(args.exception_audit, "exception_audit")
     sound_audit = cfg_path(args.sound_audit, "sound_audit")
     reading_audit = cfg_path(args.reading_audit, "reading_audit")
@@ -1022,6 +1034,11 @@ def main() -> int:
         errors.append("缺少节目硬终点（请传入 --program-end 或在项目配置中设置 program_end）")
     if include_dialogue and dialogue_srt is None:
         errors.append("开启了双轨混轨（include_dialogue），必须提供核准对白字幕 --dialogue-srt")
+    if include_dialogue and export_dialogue_srt is not None:
+        errors.append(
+            "不能同时开启全量对白混轨（--include-dialogue）和选择性外文对白混轨（--export-dialogue-srt）；"
+            "中外混语片请关闭 include_dialogue，仅通过 --export-dialogue-srt 导出外文对白"
+        )
 
     if reading_buffer_ms < 0 or dialogue_guard_ms < 0:
         errors.append("--reading-buffer-ms 与 --dialogue-guard-ms 不能为负数")
@@ -1063,6 +1080,17 @@ def main() -> int:
         except (OSError, UnicodeError, ValueError) as error:
             errors.append(str(error))
 
+    export_dialogue: list[Subtitle] | None = None
+    if export_dialogue_srt is not None:
+        try:
+            export_dialogue = load_srt(export_dialogue_srt, "外文对白字幕", allow_empty=True)
+            if not export_dialogue:
+                warnings.append("外文对白字幕为空，本次导出仅包含纯画面口述")
+        except (OSError, UnicodeError, ValueError) as error:
+            errors.append(str(error))
+
+    avoid_dialogue = merge_dialogue_tracks(dialogue, export_dialogue)
+
     program_end: int | None = None
     if program_end_str:
         try:
@@ -1078,7 +1106,7 @@ def main() -> int:
             if item.end_ms > program_end:
                 errors.append(f"第 {item.row} 行 [{item.start_text}] 越过节目终点 {program_end_str}")
 
-    errors.extend(validate_pure_descriptions(descriptions, dialogue))
+    errors.extend(validate_pure_descriptions(descriptions, avoid_dialogue))
     errors.extend(validate_description_overlaps(descriptions))
     rate_errors, rate_metrics = validate_reading_rates(descriptions)
     errors.extend(rate_errors)
@@ -1098,7 +1126,7 @@ def main() -> int:
             exc_errors,
             exc_warnings,
         ) = validate_exception_audit(
-            exception_audit, program_end, descriptions, dialogue, max_sync_advance_ms
+            exception_audit, program_end, descriptions, avoid_dialogue, max_sync_advance_ms
         )
         errors.extend(exc_errors)
         warnings.extend(exc_warnings)
@@ -1109,9 +1137,9 @@ def main() -> int:
     errors.extend(gran_errors)
     warnings.extend(gran_warnings)
 
-    if dialogue is not None:
+    if avoid_dialogue is not None:
         sep_errors, sep_warnings = validate_dialogue_display_separation(
-            descriptions, dialogue, approved_voice_press, dialogue_guard_ms
+            descriptions, avoid_dialogue, approved_voice_press, dialogue_guard_ms
         )
         errors.extend(sep_errors)
         warnings.extend(sep_warnings)
@@ -1127,7 +1155,7 @@ def main() -> int:
         reading_rows, measured_occupancy, read_errors = validate_reading_audit(
             reading_audit,
             descriptions,
-            dialogue,
+            avoid_dialogue,
             approved_voice_press,
             program_end,
             reading_buffer_ms,
@@ -1140,7 +1168,7 @@ def main() -> int:
             revision_change_audit,
             baseline_srt,
             descriptions,
-            dialogue,
+            avoid_dialogue,
             program_end,
             project_mode,
         )
@@ -1168,7 +1196,7 @@ def main() -> int:
         return 1
 
     assert output_dir is not None and program_end is not None
-    export_track = build_export_track(descriptions, dialogue, include_dialogue)
+    export_track = build_export_track(descriptions, dialogue, include_dialogue, export_dialogue)
     try:
         srt_path, lrc_path = write_and_verify_outputs(
             export_track, output_dir, export_basename, export_lrc, args.lrc_fraction_digits
@@ -1178,24 +1206,28 @@ def main() -> int:
         return 1
 
     hard_occupied: list[Entry | Subtitle | MeasuredSpeech] = list(descriptions)
-    if dialogue is not None:
-        hard_occupied.extend(dialogue)
+    if avoid_dialogue is not None:
+        hard_occupied.extend(avoid_dialogue)
     hard_gaps = merged_gaps(hard_occupied, program_end, long_gap_ms)
 
     effective_gaps: list[tuple[int, int]] | None = None
     if measured_occupancy is not None:
         eff_occupied: list[Entry | Subtitle | MeasuredSpeech] = list(measured_occupancy)
-        if dialogue is not None:
-            eff_occupied.extend(dialogue)
+        if avoid_dialogue is not None:
+            eff_occupied.extend(avoid_dialogue)
         effective_gaps = merged_gaps(eff_occupied, program_end, long_gap_ms)
 
+    mixed_on_export = bool(export_dialogue) if export_dialogue is not None else bool(include_dialogue and dialogue)
     print(f"PROJECT_MODE={project_mode.upper()}")
     if project_mode == "patch":
         print("SCOPE=PATCH_TARGETED_ONLY")
         print("FULL_FILM_SCAN=NOT_PERFORMED")
     print(f"DESCRIPTIONS={len(descriptions)}")
-    print(f"DIALOGUE_TRACK={len(dialogue) if dialogue is not None else 0}")
-    print(f"MIXED_DIALOGUE_ON_EXPORT={1 if include_dialogue else 0}")
+    print(f"DIALOGUE_TRACK={len(avoid_dialogue) if avoid_dialogue is not None else 0}")
+    if export_dialogue is not None:
+        print("EXPORT_DIALOGUE_MODE=FOREIGN_ONLY")
+        print(f"EXPORT_DIALOGUE_TRACK={len(export_dialogue)}")
+    print(f"MIXED_DIALOGUE_ON_EXPORT={1 if mixed_on_export else 0}")
     print(f"TOTAL_EXPORTED={len(export_track)}")
     print("SRT_DISPLAY_OVERLAP=0")
     print(f"APPROVED_VOICE_PRESS_DIALOGUE={len(approved_voice_press)}")
