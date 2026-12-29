@@ -13,25 +13,26 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
-    ACCEPTANCE_HEADERS,
     DEFAULT_DIALOGUE_GUARD_MS,
     DEFAULT_LONG_CUE_MAX_MS,
     DEFAULT_LONG_CUE_WARNING_MS,
     DEFAULT_LONG_GAP_MS,
     DEFAULT_MAX_SYNC_ADVANCE_MS,
     DEFAULT_READING_BUFFER_MS,
-    EXCEPTION_HEADERS,
     GENRE_PRESETS,
     READING_HEADERS,
     REVISION_CHANGE_HEADERS,
+    ROLE_DESCRIPTION,
+    ROLE_SUBTITLE,
     SCRIPT_HEADERS,
-    SOUND_HEADERS,
+    Layout,
     identity,
     load_srt,
     ms_to_timecode,
     sha256,
     valid_timecode,
     write_csv_rows,
+    write_srt,
 )
 
 INVALID_TITLE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -45,15 +46,6 @@ SUBTITLE_AD_RE = re.compile(
 
 def is_subtitle_ad(text: str) -> bool:
     return bool(SUBTITLE_AD_RE.search(text))
-
-
-def write_cleaned_srt(path: Path, items: list) -> None:
-    blocks = []
-    for idx, sub in enumerate(items, 1):
-        start_tc = ms_to_timecode(sub.start_ms).replace(".", ",")
-        end_tc = ms_to_timecode(sub.end_ms).replace(".", ",")
-        blocks.append(f"{idx}\n{start_tc} --> {end_tc}\n{sub.text}")
-    path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8-sig", newline="\r\n")
 
 
 def normalized_title(value: str) -> str:
@@ -100,6 +92,11 @@ def main() -> int:
         "--engineering-dir",
         help="原片目录内收拢工程的文件夹名（如 示例剧集口述影像工程；省略时默认取 <原片父目录名>口述影像工程）",
     )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="桌面版用：工程直接建在 --workspace-root 里，不再套一层文件夹；里面已有工程时，修订工程另建在“修订”文件夹里",
+    )
     parser.add_argument("--title", help="正式片名或集数；省略时采用原片文件名去扩展名（如 01、02）")
     parser.add_argument(
         "--no-clean-subtitle-ads",
@@ -112,7 +109,7 @@ def main() -> int:
         dest="sync_to_source_dir",
         action="store_true",
         default=None,
-        help="每次导出草稿与正式版均自动同步为原片旁同名 SRT，并把原片旁原有同名字幕收进项目 原始字幕/ 目录（当项目建在原片目录时默认开启）",
+        help="每次导出草稿与正式版均自动同步为原片旁同名 SRT，并把原片旁原有同名字幕复制到项目 原始字幕/ 目录（当项目建在原片目录时默认开启）",
     )
     sync_group.add_argument(
         "--no-sync-to-source-dir",
@@ -139,20 +136,23 @@ def main() -> int:
         default="zh",
         help="原片对白语言：zh 中文（不并入对白）；non-zh 外语（并入全量对白）；mixed 中外混语（中文仅避让不导字幕，仅并入外文对白字幕）",
     )
-    parser.add_argument("--dialogue-srt", type=Path, help="全片原对白字幕（用于空档避让；将复制固化为草稿/基线/核准对白字幕.srt）")
+    parser.add_argument("--dialogue-srt", type=Path, help="全片原对白字幕（用于空档避让；将复制固化为工程里的校对字幕.srt）")
     parser.add_argument(
         "--foreign-dialogue-srt",
         type=Path,
-        help="中外混语片专用：仅含外文对白译文的字幕（固化为草稿/基线/外文对白字幕.srt，导出时仅混入此轨）",
+        help="中外混语片专用：仅含外文对白译文的字幕（固化为工程里的外文对白字幕.srt，导出时仅混入此轨）",
     )
     include_group = parser.add_mutually_exclusive_group()
     include_group.add_argument("--include-dialogue", dest="include_dialogue", action="store_true", default=None)
     include_group.add_argument("--no-include-dialogue", dest="include_dialogue", action="store_false")
-    parser.add_argument("--no-lrc", action="store_true", help="只导出 SRT，不生成 LRC")
+    lrc = parser.add_mutually_exclusive_group()
+    lrc.add_argument("--no-lrc", dest="export_lrc", action="store_false", help="只导出 SRT（默认）")
+    lrc.add_argument("--export-lrc", action="store_true", help="同时导出 LRC")
+    parser.set_defaults(export_lrc=False)
     parser.add_argument(
         "--baseline-srt",
         type=Path,
-        help="revision 或 patch 模式必需：已有只读基线 SRT（自动固化到草稿/基线/内容基线.srt）",
+        help="revision 或 patch 模式必需：已有只读基线 SRT（自动固化为工程里的内容基线.srt）",
     )
     parser.add_argument(
         "--empty-working-csv",
@@ -162,7 +162,7 @@ def main() -> int:
     parser.add_argument(
         "--with-reading-audit",
         action="store_true",
-        help="同时创建草稿/实测朗读记录.csv（仅当计划记录真实计时朗读时开启）",
+        help="同时创建实测朗读记录.csv（仅当计划记录真实计时朗读时开启）",
     )
     parser.add_argument("--target-audience", help="目标受众与分级（单行文本）")
     parser.add_argument("--platform-spec", help="委托方、平台或地区规范（单行文本）")
@@ -266,6 +266,19 @@ def main() -> int:
             print(f"error: {error}", file=sys.stderr)
             return 1
 
+    # 旧稿里标为对白译文的条目就是现在要读的译文（可能改过）：单独导出，不混进口述，也不换回原来的对白字幕。
+    baseline_subtitles = [item for item in baseline_items if item.role == ROLE_SUBTITLE]
+    keep_subtitles = bool(baseline_subtitles) and foreign_dialogue_srt is None
+    if keep_subtitles:
+        if args.include_dialogue:
+            print("error: 旧稿已标出对白译文，会按旧稿保留，不能再用 --include-dialogue 混入全量对白", file=sys.stderr)
+            return 1
+        foreign_dialogue_items = baseline_subtitles
+        use_foreign_export_track = True
+        include_dialogue = False
+    elif baseline_subtitles:
+        print(f"warning: 旧稿有 {len(baseline_subtitles)} 条对白译文，本次改用 --foreign-dialogue-srt 指定的字幕", file=sys.stderr)
+
     try:
         title = normalized_title(args.title if args.title is not None else source_media.stem)
         target_audience = normalized_note(args.target_audience, "按原节目受众与分级核准", "目标受众与分级")
@@ -275,7 +288,16 @@ def main() -> int:
         return 1
 
     source_dir = source_media.parent.resolve(strict=True)
-    if workspace_root == source_dir:
+    if args.in_place:
+        if workspace_root == source_dir:
+            print("error: --in-place 需要用 --workspace-root 指定原片目录以外的工作文件夹", file=sys.stderr)
+            return 1
+        project_dir = workspace_root
+        number = 1
+        while args.project_mode != "new" and Layout(project_dir).config.exists():
+            project_dir = workspace_root / ("修订" if number == 1 else f"修订 {number}")
+            number += 1
+    elif workspace_root == source_dir:
         if args.engineering_dir:
             try:
                 eng_name = normalized_title(args.engineering_dir)
@@ -288,29 +310,29 @@ def main() -> int:
         project_dir = workspace_root / eng_name / title
     else:
         project_dir = workspace_root / f"{title}-口述影像"
-    if project_dir.exists():
+    if project_dir.exists() and not (args.in_place and project_dir == workspace_root):
         print(f"error: 项目目录已存在，不会覆盖：{project_dir}", file=sys.stderr)
         return 1
 
-    draft_dir = project_dir / "草稿"
-    baseline_dir = draft_dir / "基线"
-    delivery_dir = project_dir / "交付"
-    working_csv = draft_dir / f"{title}_画面口述.csv"
-    exception_csv = draft_dir / "同步与例外台账.csv"
-    sound_csv = draft_dir / "关键原声反查台账.csv"
-    acceptance_csv = draft_dir / "用户接受记录.csv"
-    reading_csv = draft_dir / "实测朗读记录.csv"
-    revision_csv = draft_dir / "修订变更记录.csv"
-    notes_md = draft_dir / "看片笔记与人物表.md"
-    config_json = draft_dir / "项目配置.json"
-    state_md = draft_dir / "项目状态.md"
-    project_baseline = baseline_dir / "内容基线.srt"
-    project_dialogue = baseline_dir / "核准对白字幕.srt"
-    project_foreign_dialogue = baseline_dir / "外文对白字幕.srt"
+    delivery_dir = project_dir
+    working_csv = project_dir / f"{title}_画面口述.csv"
+    exception_csv = project_dir / "特殊口述记录.csv"
+    sound_csv = project_dir / "关键原声记录.csv"
+    reading_csv = project_dir / "实测朗读记录.csv"
+    revision_csv = project_dir / "修订变更记录.csv"
+    notes_md = project_dir / "分析笔记.md"
+    config_json = project_dir / "项目配置.json"
+    state_md = project_dir / "制作进度.md"
+    project_baseline = project_dir / "内容基线.srt"
+    project_dialogue = project_dir / "校对字幕.srt"
+    project_foreign_dialogue = project_dir / "外文对白字幕.srt"
+    for made in (config_json, working_csv, notes_md, state_md, project_baseline, project_dialogue, project_foreign_dialogue, revision_csv):
+        if made.exists():
+            print(f"error: 工程文件已存在，不会覆盖：{made}", file=sys.stderr)
+            return 1
 
     try:
-        draft_dir.mkdir(parents=True, exist_ok=False)
-        delivery_dir.mkdir()
+        project_dir.mkdir(parents=True, exist_ok=True)
 
         # 双轨分离：预填纯画面口述（从基线中自动剔除对白字幕与外文对白字幕）
         initial_rows = []
@@ -321,16 +343,15 @@ def main() -> int:
                 if rem_dialogue[key] == 0:
                     rem_dialogue[key] = 1
             for sub in baseline_items:
+                if sub.role == ROLE_SUBTITLE:
+                    continue
                 key = identity(sub)
-                if rem_dialogue[key] > 0:
+                if sub.role != ROLE_DESCRIPTION and rem_dialogue[key] > 0:
                     rem_dialogue[key] -= 1
                     continue
                 initial_rows.append([ms_to_timecode(sub.start_ms), ms_to_timecode(sub.end_ms), sub.text])
 
         write_csv_rows(working_csv, SCRIPT_HEADERS, initial_rows)
-        write_csv_rows(exception_csv, EXCEPTION_HEADERS)
-        write_csv_rows(sound_csv, SOUND_HEADERS)
-        write_csv_rows(acceptance_csv, ACCEPTANCE_HEADERS)
 
         if args.with_reading_audit:
             write_csv_rows(reading_csv, READING_HEADERS)
@@ -338,39 +359,40 @@ def main() -> int:
         dialogue_rel = None
         cleaned_ad_count = 0
         if dialogue_srt is not None:
-            baseline_dir.mkdir(parents=True, exist_ok=True)
             if not args.no_clean_subtitle_ads:
                 kept_dialogue = [sub for sub in dialogue_items if not is_subtitle_ad(sub.text)]
                 cleaned_ad_count = len(dialogue_items) - len(kept_dialogue)
                 if cleaned_ad_count > 0:
                     dialogue_items = kept_dialogue
-                    write_cleaned_srt(project_dialogue, dialogue_items)
+                    write_srt(project_dialogue, dialogue_items)
                 else:
                     shutil.copy2(dialogue_srt, project_dialogue)
             else:
                 shutil.copy2(dialogue_srt, project_dialogue)
-            dialogue_rel = f"草稿/基线/{project_dialogue.name}"
+            dialogue_rel = project_dialogue.name
 
         export_dialogue_rel = None
         cleaned_foreign_ad_count = 0
         if use_foreign_export_track:
-            baseline_dir.mkdir(parents=True, exist_ok=True)
             if foreign_dialogue_srt is not None:
                 if not args.no_clean_subtitle_ads and foreign_dialogue_items:
                     kept_foreign = [sub for sub in foreign_dialogue_items if not is_subtitle_ad(sub.text)]
                     cleaned_foreign_ad_count = len(foreign_dialogue_items) - len(kept_foreign)
                     if cleaned_foreign_ad_count > 0:
                         foreign_dialogue_items = kept_foreign
-                        write_cleaned_srt(project_foreign_dialogue, foreign_dialogue_items)
+                        write_srt(project_foreign_dialogue, foreign_dialogue_items)
                     else:
                         shutil.copy2(foreign_dialogue_srt, project_foreign_dialogue)
                 else:
                     shutil.copy2(foreign_dialogue_srt, project_foreign_dialogue)
+            elif keep_subtitles:
+                write_srt(project_foreign_dialogue, foreign_dialogue_items)
             else:
                 project_foreign_dialogue.write_text("", encoding="utf-8-sig", newline="\r\n")
-            export_dialogue_rel = f"草稿/基线/{project_foreign_dialogue.name}"
+            export_dialogue_rel = project_foreign_dialogue.name
 
         archived_original_sub: Path | None = None
+        orig_hash = None
         if sync_to_source_dir and has_adjacent_srt:
             orig_sub_dir = project_dir / "原始字幕"
             orig_sub_dir.mkdir(parents=True, exist_ok=True)
@@ -379,13 +401,11 @@ def main() -> int:
             shutil.copy2(adjacent_srt, archived_target)
             if sha256(archived_target) != orig_hash:
                 raise OSError(f"归档原片旁字幕校验不一致：{archived_target}")
-            adjacent_srt.unlink()
             archived_original_sub = archived_target
 
         baseline_hash = None
         if args.project_mode in {"revision", "patch"}:
             assert baseline_srt is not None
-            baseline_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(baseline_srt, project_baseline)
             baseline_hash = sha256(project_baseline)
             write_csv_rows(revision_csv, REVISION_CHANGE_HEADERS)
@@ -394,7 +414,7 @@ def main() -> int:
         if notes_template.is_file():
             shutil.copy2(notes_template, notes_md)
         else:
-            notes_md.write_text("# 看片笔记、人物称谓与画面文字表\n", encoding="utf-8", newline="\n")
+            notes_md.write_text("# 分析笔记、人物称谓与画面文字表\n", encoding="utf-8", newline="\n")
 
         config = {
             "title": title,
@@ -403,25 +423,25 @@ def main() -> int:
             "genre": args.genre,
             "source_language": args.source_language,
             "include_dialogue": include_dialogue,
-            "export_lrc": not args.no_lrc,
+            "export_lrc": args.export_lrc,
             "export_basename": f"{title}_口述影像",
             "sync_candidate_to_source_dir": sync_to_source_dir,
             "sync_delivery_to_source_dir": sync_to_source_dir,
+            "initial_adjacent_sha256": orig_hash,
             "archived_original_subtitle": (
                 f"原始字幕/{archived_original_sub.name}" if archived_original_sub is not None else None
             ),
             "program_end": args.program_end,
             "dialogue_srt": dialogue_rel,
             "export_dialogue_srt": export_dialogue_rel,
-            "working_csv": f"草稿/{working_csv.name}",
-            "exception_audit": f"草稿/{exception_csv.name}",
-            "sound_audit": f"草稿/{sound_csv.name}",
-            "user_acceptance_record": f"草稿/{acceptance_csv.name}",
-            "reading_audit": f"草稿/{reading_csv.name}" if args.with_reading_audit else None,
-            "baseline_srt": f"草稿/基线/{project_baseline.name}" if baseline_hash else None,
+            "working_csv": working_csv.name,
+            "exception_audit": exception_csv.name,
+            "sound_audit": sound_csv.name,
+            "reading_audit": reading_csv.name if args.with_reading_audit else None,
+            "baseline_srt": project_baseline.name if baseline_hash else None,
             "baseline_sha256": baseline_hash,
-            "revision_change_audit": f"草稿/{revision_csv.name}" if baseline_hash else None,
-            "default_candidate_output_dir": "草稿/候选导出",
+            "revision_change_audit": revision_csv.name if baseline_hash else None,
+            "default_candidate_output_dir": "候选导出",
             "reading_buffer_ms": args.reading_buffer_ms,
             "long_gap_ms": args.long_gap_ms,
             "max_sync_advance_ms": args.max_sync_advance_ms,
@@ -446,34 +466,36 @@ def main() -> int:
             "non-zh": "非中文（导出时混入全量核准中文对白字幕）",
             "mixed": "中外混语（中文对白仅避让不导出，仅导出外文对白的中文字幕）",
         }
-        if export_dialogue_rel:
+        if keep_subtitles:
+            mix_desc = f"沿用旧稿中的对白译文（`{export_dialogue_rel}`，保留用户改动；全片对白轨仅作避让）"
+        elif export_dialogue_rel:
             mix_desc = f"选择性混轨（全片对白轨仅作避让，导出时仅混入外文对白轨 `{export_dialogue_rel}`）"
         elif include_dialogue:
-            mix_desc = "开启（导出时自动把核准对白字幕与纯画面口述混轨）"
+            mix_desc = "开启（导出时自动把校对字幕与纯画面口述混轨）"
         else:
             mix_desc = "关闭（仅导出纯画面口述）"
         state_lines = [
-            "# 项目状态",
+            "# 制作进度",
             "",
             f"- 原片只读路径：`{source_media}`",
             f"- 项目模式：{mode_names[args.project_mode]}",
             f"- 片型预设：{genre_info['name']}（{genre_info['focus']}）",
             f"- 原片语言：{lang_labels[args.source_language]}",
             f"- 双轨混轨开关：{mix_desc}",
-            f"- 交付格式：SRT（主交付）{'+ LRC' if not args.no_lrc else '（已关闭 LRC）'}；默认文件名前缀 `{title}_口述影像`",
-            f"- 原片旁同名同步字幕：{'已开启 → `' + str(adjacent_srt) + '`（草稿与正式版均同步至此，覆盖前旧版自动收进 `草稿/历史备份/`）' if sync_to_source_dir else '未开启'}",
-            f"- 原片旁原字幕留底：{f'`原始字幕/{archived_original_sub.name}`（已校验并安全移入项目内）' if archived_original_sub is not None else '无原片旁同名字幕'}",
-            f"- 候选字幕导出路径：`{project_dir / '草稿' / '候选导出' / f'{title}_口述影像.srt'}`",
-            f"- 正式交付字幕路径：`{delivery_dir / f'{title}_口述影像.srt'}`（确认通过后由 `promote.py` 写入）",
-            f"- 全片核准对白轨（用于空档避让）：{f'`{dialogue_rel}`（共 {len(dialogue_items)} 条' + (f'，已自动清理 {cleaned_ad_count} 条下载站广告' if cleaned_ad_count else '') + '；自译或调时请直接维护此副本，原片旁字幕只读）' if dialogue_rel else '尚未提供'}",
+            f"- 交付格式：SRT（主交付）{'+ LRC' if args.export_lrc else '（已关闭 LRC）'}；默认文件名前缀 `{title}_口述影像`",
+            f"- 原片旁同名同步字幕：{'已开启 → `' + str(adjacent_srt) + '`（草稿与正式版均同步至此，覆盖前旧版自动收进 `历史备份/`）' if sync_to_source_dir else '未开启'}",
+            f"- 原片旁原字幕留底：{f'`原始字幕/{archived_original_sub.name}`（已校验副本，初始化保留原件）' if archived_original_sub is not None else '未启用归档或没有原字幕'}",
+            ("- 正式交付字幕路径：由软件指定，见任务说明里的 `--desktop-result`" if args.in_place else
+             f"- 正式交付字幕路径：`{delivery_dir / f'{title}_口述影像.srt'}`（校验后直接由 `validate_and_export.py` 写入）"),
+            f"- 校对字幕（全片对白，用于空档避让）：{f'`{dialogue_rel}`（共 {len(dialogue_items)} 条' + (f'，已自动清理 {cleaned_ad_count} 条下载站广告' if cleaned_ad_count else '') + '；自译或调时请直接维护此副本，原始留底只读）' if dialogue_rel else '尚未提供'}",
             f"- 目标受众与分级：{target_audience}",
             f"- 委托方／平台规范：{platform_spec}",
             f"- 节目硬终点：{f'`{args.program_end}`' if args.program_end else '待核准'}",
-            f"- 只读内容基线：{f'`草稿/基线/{project_baseline.name}`（SHA-256 `{baseline_hash}`）' if baseline_hash else '不适用（新制项目）'}",
-            f"- 纯画面口述轨：`草稿/{working_csv.name}`（三列精简格式，当前 {len(initial_rows)} 条）",
-            f"- 看片笔记与分段进度：`草稿/{notes_md.name}`",
-            f"- 同步与例外台账（按需）：`草稿/{exception_csv.name}`",
-            f"- 关键原声反查台账（按需）：`草稿/{sound_csv.name}`",
+            f"- 只读内容基线：{f'`{project_baseline.name}`（SHA-256 `{baseline_hash}`）' if baseline_hash else '不适用（新制项目）'}",
+            f"- 纯画面口述轨：`{working_csv.name}`（三列精简格式，当前 {len(initial_rows)} 条）",
+            f"- 分析笔记：`{notes_md.name}`",
+            f"- 特殊口述记录（有内容才建）：`{exception_csv.name}`",
+            f"- 关键原声记录（有内容才建）：`{sound_csv.name}`",
         ]
         if export_dialogue_rel:
             state_lines.append(
@@ -482,20 +504,22 @@ def main() -> int:
                 + "；中文对白不写入此文件）"
             )
         if baseline_hash:
-            state_lines.append(f"- 修订变更记录（Diff 驱动）：`草稿/{revision_csv.name}`")
+            state_lines.append(f"- 修订变更记录（Diff 驱动）：`{revision_csv.name}`")
         if args.with_reading_audit:
-            state_lines.append(f"- 实测朗读记录（可选）：`草稿/{reading_csv.name}`")
+            state_lines.append(f"- 实测朗读记录（可选）：`{reading_csv.name}`")
         state_lines.extend(
             [
-                f"- 用户接受记录（晋升正式版必需）：`草稿/{acceptance_csv.name}`",
-                "- 当前权威交付：尚未确立（`交付/` 保持空白，确认后用 `scripts/promote.py` 一键安全晋升）",
                 "",
                 "## 复核进度与待定事项",
                 "- 看听核验：" + ("待全片分段核对" if args.project_mode != "patch" else "仅核对指定修改区间（不冒充全片重看）"),
                 "- 自动体检（lint_script）与节奏试读：待完成",
-                "- 遮屏连听与独立复核：待完成",
-                "- 目标用户验收：待目标用户验收",
+                "- 脱离画面连读与关键事件查漏（注明听音或文本推演）：待完成",
                 "- 用户暂缓／待确认事项：无",
+                "",
+                "## 续作摘要",
+                "- 已核验至 / 已写至 / 下一步：尚未开始",
+                "- 场景、人物称谓、局面变化、关键物件与未揭示线索：待记录",
+                "- 接缝、未完成动作、声画风险及字幕策略：待记录",
             ]
         )
         state_md.write_text("\n".join(state_lines) + "\n", encoding="utf-8", newline="\n")
@@ -515,6 +539,8 @@ def main() -> int:
         print(f"FOREIGN_DIALOGUE_SRT={project_foreign_dialogue}")
         if cleaned_foreign_ad_count:
             print(f"CLEANED_FOREIGN_AD_ENTRIES={cleaned_foreign_ad_count}")
+    if keep_subtitles:
+        print(f"BASELINE_SUBTITLES_KEPT={len(foreign_dialogue_items)}")
     print(f"NOTES={notes_md}")
     print(f"EXCEPTION_AUDIT={exception_csv}")
     print(f"SOUND_AUDIT={sound_csv}")
@@ -523,15 +549,14 @@ def main() -> int:
         print(f"REVISION_CHANGE_AUDIT={revision_csv}")
     if args.with_reading_audit:
         print(f"READING_AUDIT={reading_csv}")
-    print(f"USER_ACCEPTANCE_RECORD={acceptance_csv}")
     print(f"SYNC_TO_SOURCE_DIR={1 if sync_to_source_dir else 0}")
     if sync_to_source_dir:
         print(f"ADJACENT_SRT={adjacent_srt}")
     if archived_original_sub is not None:
         print(f"ARCHIVED_ORIGINAL_SUBTITLE={archived_original_sub}")
-    print(f"CANDIDATE_SRT={project_dir / '草稿' / '候选导出' / f'{title}_口述影像.srt'}")
     print(f"DELIVERY={delivery_dir}")
-    print(f"DELIVERY_SRT={delivery_dir / f'{title}_口述影像.srt'}")
+    if not args.in_place:
+        print(f"DELIVERY_SRT={delivery_dir / f'{title}_口述影像.srt'}")
     return 0
 
 

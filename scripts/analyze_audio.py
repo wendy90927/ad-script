@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import Subtitle, load_srt, ms_to_timecode, timecode_to_ms  # noqa: E402
+from _evidence import cache_key, remember, reuse
+from _common import Subtitle, load_srt, ms_to_timecode, timecode_to_ms, work_dir  # noqa: E402
 
 PTS_TIME_RE = re.compile(r"pts_time:([0-9.]+)")
 RMS_RE = re.compile(r"lavfi\.astats\.Overall\.RMS_level=([\-0-9.]+)")
@@ -220,19 +221,27 @@ def cmd_clip(args: argparse.Namespace) -> int:
                 audio_bitrate,
             ]
         )
-    command.append(str(args.output))
-
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if completed.returncode:
-        print(f"error: 切片提取失败：{completed.stderr.strip()}", file=sys.stderr)
-        return completed.returncode
+    if args.output.resolve() == media_file or args.output.is_symlink():
+        print("error: 不能覆盖原片或写入链接", file=sys.stderr)
+        return 1
+    try:
+        options = {"clip": command[1:], "suffix": suffix, "mode": "clip-v1"}
+        key = cache_key(media_file, ffmpeg, options)
+        cached = not args.refresh and reuse(args.output, key) is not None
+        if not cached:
+            with work_dir(args.output.parent) as tmp:
+                target = Path(tmp) / ("clip" + suffix)
+                result = subprocess.run(command + [str(target)], capture_output=True)
+                if result.returncode or not target.is_file() or not target.stat().st_size:
+                    raise ValueError(result.stderr[-600:].decode("utf-8", errors="replace") or "切片为空")
+                if key != cache_key(media_file, ffmpeg, options):
+                    raise ValueError("切片期间原片发生变化")
+                target.replace(args.output)
+            remember(args.output, key, [args.output], {})
+        print("CACHE=HIT" if cached else "CACHE=MISS")
+    except (OSError, ValueError) as error:
+        print(f"error: 切片提取失败：{error}", file=sys.stderr)
+        return 1
 
     size_bytes = args.output.stat().st_size if args.output.is_file() else 0
     print(f"CLIP={args.output}")
@@ -272,6 +281,7 @@ def main() -> int:
     p_clip.add_argument("--channels", type=int, default=1, help="声道数（默认 1 单声道；核验左右方位可设 2）")
     p_clip.add_argument("--max-seconds", type=float, default=120.0, help="单次切片最大时长保护秒数（默认 120；0 表示关闭）")
     p_clip.add_argument("--full-quality", action="store_true", help="保留原分辨率与原帧率（仅用于极短精查片段）")
+    p_clip.add_argument("--refresh", action="store_true", help="忽略缓存重新提取")
     p_clip.set_defaults(func=cmd_clip)
 
     args = parser.parse_args()

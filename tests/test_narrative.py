@@ -1,0 +1,126 @@
+"""Narrative checks are prompts. No test depends on a model reproducing a sentence."""
+from pathlib import Path
+import sys
+import unittest
+from tempfile import TemporaryDirectory
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import lint_script
+from _common import Entry, Subtitle, ms_to_timecode
+from _narrative import narrative_checks
+
+
+def track(*lines):
+    return [Entry(i+1, str(i), ms_to_timecode(t), ms_to_timecode(t+900), t, t+900, 900, line)
+            for i, line in enumerate(lines) for t in [2000*i]]
+
+
+NOTES = """## 1. 人物与称谓表
+| 阿秋 | 00:00:02.000 | | | 男孩、阿宝 | |
+## 6. 覆盖与关键事件
+| 00:00:00.750--00:00:04.000 | 抽帧核查 | 未听 | 〔扇子／风扇〕→〔偷笑/坏笑〕→〔开关〕 | | | |
+"""
+
+
+class NarrativeTests(unittest.TestCase):
+    def test_marked_words_and_reveal(self):
+        items = track("男孩举着扇子。", "阿秋坏笑，按下开关。")
+        groups = narrative_checks(items, [], NOTES)
+        self.assertTrue(groups["关键画面反查"])
+        self.assertFalse(groups["关键事件用词"])
+        checked = NOTES.replace("→〔开关〕 | | | |", "→〔开关〕 | | | 反查@00:00:02.250 阿秋偷笑后按开关 |")
+        self.assertFalse(any(narrative_checks(items, [], checked).values()))
+        outside = checked.replace("反查@00:00:02.250", "反查@00:00:00.500")
+        self.assertTrue(narrative_checks(items, [], outside)["关键画面反查"])
+        items = track("阿秋举着风扇。", "男孩偷笑。", "开关响了。")
+        g = narrative_checks(items, [], NOTES)
+        self.assertEqual(len(g["称谓与点名"]), 2)
+        self.assertFalse(any("未见" in reason for _, reason in g["称谓与点名"]))
+        self.assertEqual(len(g["关键事件用词"]), 1)
+        self.assertIn("开关", g["关键事件用词"][0][1])
+        self.assertNotIn("风扇", g["关键事件用词"][0][1])
+
+    def test_empty_or_bad_notes_are_nonfatal(self):
+        self.assertFalse(any(narrative_checks([], [], NOTES.split("## 6")[0]).values()))
+        g = narrative_checks([], [], NOTES.replace("00:00:00.750", "无"))
+        self.assertIn("范围", g["关键事件用词"][0][1])
+
+    def test_implicit_subject_and_explicit_actor(self):
+        g = narrative_checks(track("阿雪转身。","又抱起娃娃。","瞪着小陈。","忽然一笑。","举起娃娃。"), [], names="阿雪，小陈")
+        self.assertEqual(len(g["动作与指代"]), 1)
+        self.assertFalse(any(narrative_checks(track("看向窗外。","小陈抱起娃娃。","举起娃娃。"), [], names="小陈").values()))
+        self.assertTrue(narrative_checks(track("阿秋跑开。","转身猛推。"), [])["动作与指代"])
+
+    def test_one_actor_may_continue_unnamed(self):
+        lines = ("阿雪转身。", "又抱起娃娃。", "忽然一笑。", "举起娃娃。")
+        self.assertFalse(narrative_checks(track(*lines), [], names="阿雪，小陈")["动作与指代"])
+        crowded = narrative_checks(track("小陈看着阿雪。", *lines[1:]), [], names="阿雪，小陈")
+        self.assertEqual(len(crowded["动作与指代"]), 1)
+
+    def test_name_gaps_and_breaks(self):
+        items = track("小陈进门。", *(["灯闪了。"]*6))
+        self.assertEqual(len(narrative_checks(items, [], names="小陈")["称谓与点名"]), 1)
+        self.assertFalse(narrative_checks(items, [Subtitle(1100,1500,"谁呀？")], names="小陈")["称谓与点名"])
+        self.assertTrue(narrative_checks(track("小陈进门。","又抱起娃娃。"), [Subtitle(1100,1500,"谁呀？")])["动作与指代"])
+
+    def test_compact_cli_with_mixed_srt(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            draft = folder/"草稿"
+            draft.mkdir()
+            (draft/"项目配置.json").write_text("{}", encoding="utf-8")
+            (draft/"看片笔记与人物表.md").write_text(NOTES, encoding="utf-8")
+            dialogue = "1\n00:00:00,800 --> 00:00:01,600\n男孩拿着风扇按开关。\n\n"
+            source = dialogue+"2\n00:00:02,000 --> 00:00:03,900\n阿秋坏笑。\n\n"
+            srt, voices = folder/"稿子.srt", folder/"对白.srt"
+            srt.write_text(source, encoding="utf-8")
+            voices.write_text(dialogue, encoding="utf-8")
+            args = ["lint_script.py", str(srt), "--dialogue-srt", str(voices), "--project-dir",
+                    str(folder), "--names", "阿秋", "--compact"]
+            with patch.object(sys, "argv", args), redirect_stdout(StringIO()) as out:
+                self.assertEqual(lint_script.main(), 0)
+            self.assertIn("DESCRIPTIONS=1", out.getvalue())
+            self.assertIn("NARRATIVE_NAMES=1 KEYWORD_RANGES=1", out.getvalue())
+            self.assertIn("开关", out.getvalue())
+            self.assertNotIn("角色点名时间索引", out.getvalue())
+            self.assertIn("角色点名时间索引", (draft/"临时证据/体检明细.md").read_text(encoding="utf-8"))
+            self.assertEqual(srt.read_text(encoding="utf-8"), source)
+
+    def lint(self, cues, dialogue, *extra):
+        """Return the full report for (start, end, text) cues in milliseconds."""
+        def srt(items):
+            stamp = lambda t: ms_to_timecode(t).replace(".", ",")
+            return "".join(f"{i}\n{stamp(a)} --> {stamp(b)}\n{t}\n\n" for i, (a, b, t) in enumerate(items, 1))
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder/"草稿").mkdir()
+            (folder/"草稿/项目配置.json").write_text("{}", encoding="utf-8")
+            script, voices = folder/"稿子.srt", folder/"对白.srt"
+            script.write_text(srt(cues), encoding="utf-8")
+            voices.write_text(srt(dialogue), encoding="utf-8")
+            args = ["lint_script.py", str(script), "--dialogue-srt", str(voices),
+                    "--project-dir", str(folder), *extra]
+            with patch.object(sys, "argv", args), redirect_stdout(StringIO()) as out:
+                self.assertEqual(lint_script.main(), 0)
+            return out.getvalue()
+
+    def test_harmless_overrun_is_counted_not_listed(self):
+        voices = [(9000, 9900, "谁？")]
+        text = "阿秋跑到岔路口，钻进了小巷。"
+        # 估时约 1.9 秒，窗口只有 1.8 秒，后面空着，不该催人删字。
+        report = self.lint([(1000, 2800, text)], voices)
+        self.assertIn("仅超显示窗=1 需复核=0 高风险=0", report)
+        self.assertNotIn("[仅超显示窗]", report)
+        self.assertNotIn(text, self.lint([(1000, 2800, text)], voices, "--compact"))
+        # 真的会撞上下一条时仍然列出。
+        clash = self.lint([(1000, 2800, text), (2850, 4000, "小梁回头。")], voices, "--compact")
+        self.assertIn("[需复核]", clash)
+
+    def test_guard_hint_offers_time_before_words(self):
+        roomy = self.lint([(1000, 3000, "阿秋跑了。")], [(3050, 4000, "站住！")])
+        self.assertIn("结束时间可直接提前", roomy)
+        tight = self.lint([(1000, 1600, "阿秋跑了。")], [(1650, 2600, "站住！")])
+        self.assertIn("距下句对白 50ms（", tight)

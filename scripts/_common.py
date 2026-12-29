@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import csv
 import hashlib
 import io
 import json
 import re
-from dataclasses import dataclass
+import shutil
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -66,17 +70,6 @@ READING_HEADERS = [
     "复核结论",
 ]
 
-ACCEPTANCE_HEADERS = [
-    "接受记录编号",
-    "候选工作表SHA256",
-    "接受状态",
-    "接受来源",
-    "接受时间",
-    "接受范围",
-    "指定正式输出目录",
-    "复核结论",
-]
-
 TIMECODE_RE = re.compile(r"^(\d{2,}):(\d{2}):(\d{2})\.(\d{3})$")
 TIMECODE_FIND_RE = re.compile(r"\d{2,}:\d{2}:\d{2}\.\d{3}")
 SRT_RANGE_RE = re.compile(
@@ -88,7 +81,6 @@ EXC_ID_RE = re.compile(r"^EXC_(\d{4,})$")
 SND_ID_RE = re.compile(r"^SND_(\d{4,})$")
 CHG_ID_RE = re.compile(r"^CHG_(\d{4,})$")
 READ_ID_RE = re.compile(r"^READ_(\d{4,})$")
-ACCEPT_ID_RE = re.compile(r"^ACCEPT_(\d{4,})$")
 LRC_LINE_RE = re.compile(r"^\[(\d+):(\d{2})\.(\d{2,3})\](.*)$")
 FORBIDDEN_LABEL_RE = re.compile(
     r"^\s*(?:(?:口述|描述|字幕|旁白|画面|音效|歌声|对白)\s*[:：]|"
@@ -98,6 +90,16 @@ FORBIDDEN_LABEL_RE = re.compile(
 STYLE_TAG_RE = re.compile(r"\{\\[^}]*\}|</?[a-zA-Z][^>]*>")
 
 VALID_END_PUNCTUATION = set("。！？!?…\"'”’」』）)》】—.")
+
+# 条目类型标记（HZYH CueRole whitespace v1，与“话中有画”共用）：0 为空格、1 为制表符，前后各两个制表符，共 52 个字符。
+# SRT 放在时间码行末尾，LRC 放在时间戳之后。
+ROLE_DESCRIPTION = "description"
+ROLE_SUBTITLE = "subtitle"
+ROLE_MARKERS = {
+    role: "\t\t" + "".join(f"{byte:08b}" for byte in b"HZYH" + bytes((1, code))).translate({48: " ", 49: "\t"}) + "\t\t"
+    for role, code in ((ROLE_DESCRIPTION, 1), (ROLE_SUBTITLE, 2))
+}
+ROLE_MARKER_LENGTH = 52
 
 SOUND_RELATIONS = {
     "主体",
@@ -125,7 +127,7 @@ GENRE_PRESETS = {
     },
     "animation": {
         "name": "动画／喜剧",
-        "focus": "对白少、视觉动作密集；按单个视觉节拍拆条保持高密度；严核支撑面、双手对应、接触部位、推拉受力与视觉笑料语义闭合。",
+        "focus": "多人互动和动作反转优先点名，追踪视线对象、神态与动作结果。保留笑点铺垫，按揭示点拆条，给音效留白。",
     },
     "documentary": {
         "name": "纪录片／科教",
@@ -141,8 +143,8 @@ DEFAULT_MAX_SYNC_ADVANCE_MS = 500
 DEFAULT_DIALOGUE_GUARD_MS = 150
 DEFAULT_SHORT_WINDOW_MS = 1200
 DEFAULT_SHORT_DIALOGUE_MS = 800
-DEFAULT_LINT_REF_CPS = 6.0
-DEFAULT_LONG_UNITS = 26
+DEFAULT_LINT_REF_CPS = 7.0
+DEFAULT_LONG_UNITS = 28
 DEFAULT_MAX_CLAUSES = 3
 
 CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！？!?]+")
@@ -168,6 +170,12 @@ class Subtitle:
     start_ms: int
     end_ms: int
     text: str
+    role: str | None = field(default=None, compare=False)   # 没有标记时为 None
+
+
+def role_of(marker: str) -> str | None:
+    """完整匹配 52 个字符才算标记；普通空白、残缺或未知版本都不算。"""
+    return next((role for role, value in ROLE_MARKERS.items() if value == marker), None)
 
 
 def timecode_to_ms(value: str) -> int:
@@ -244,10 +252,71 @@ def estimate_spoken_ms(text: str, ref_cps: float = DEFAULT_LINT_REF_CPS) -> int:
         return 0
     body = cleaned.rstrip(TRAILING_PUNCT_CHARS)
     pause_ms = sum(
-        200 if ch in MAJOR_PAUSE_CHARS else (100 if ch in MINOR_PAUSE_CHARS else 0)
+        150 if ch in MAJOR_PAUSE_CHARS else (80 if ch in MINOR_PAUSE_CHARS else 0)
         for ch in body
     )
     return int(round((units / ref_cps) * 1000)) + pause_ms
+
+
+OVERRUN_TOLERANCE_MS = 500
+
+
+@dataclass(frozen=True)
+class TimingRisk:
+    cue: Entry | Subtitle
+    estimate_ms: int
+    display_ms: int
+    intrusion_ms: int
+    boundary: str
+
+    @property
+    def level(self) -> str:
+        if self.intrusion_ms > OVERRUN_TOLERANCE_MS:
+            return "高风险"
+        return "需复核" if self.intrusion_ms else "仅超显示窗"
+
+
+def timing_risks(track: list[Entry] | list[Subtitle], dialogue: list[Subtitle] | None,
+                 program_end: int | None, ref_cps: float) -> list[TimingRisk]:
+    """Separate display overflow from a collision with the next protected event."""
+    starts = sorted(d.start_ms for d in dialogue or [])
+    risks = []
+    for index, cue in enumerate(track):
+        estimate = estimate_spoken_ms(cue.text, ref_cps)
+        finish = cue.start_ms + estimate
+        if finish <= cue.end_ms:
+            continue
+        boundaries = []
+        if index+1 < len(track):
+            boundaries.append((track[index+1].start_ms, "下条字幕"))
+        j = bisect_left(starts, cue.end_ms)
+        if j < len(starts):
+            boundaries.append((starts[j], "下句对白"))
+        if program_end is not None:
+            boundaries.append((program_end, "节目终点"))
+        when, label = min(boundaries, default=(finish, "后续边界未知"))
+        risks.append(TimingRisk(cue, estimate, finish - cue.end_ms, max(0, finish - when), label))
+    return sorted(risks, key=lambda item: (-item.intrusion_ms, -item.display_ms))
+
+
+def risk_summary(risks: list[TimingRisk]) -> str:
+    return " ".join(f"{level}={sum(r.level == level for r in risks)}"
+                    for level in ("仅超显示窗", "需复核", "高风险"))
+
+
+@contextmanager
+def work_dir(parent: Path):
+    """Yield a private staging folder inside parent and remove it afterwards.
+
+    tempfile asks for mode 0o700. On Windows, recent Python versions turn that into an
+    owner-only ACL, which locks out sandboxed callers (WinError 5). Inherit the parent's ACL.
+    """
+    path = Path(parent) / f"tmp{uuid.uuid4().hex[:12]}"
+    path.mkdir()
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def sha256(path: Path) -> str:
@@ -286,10 +355,24 @@ def load_srt(path: Path, label: str = "原字幕", allow_empty: bool = False) ->
         values = match.groups()
         start_ms = ((int(values[0]) * 60 + int(values[1])) * 60 + int(values[2])) * 1000 + int(values[3])
         end_ms = ((int(values[4]) * 60 + int(values[5])) * 60 + int(values[6])) * 1000 + int(values[7])
+        if any(int(values[i]) >= 60 for i in (1, 2, 5, 6)):
+            raise ValueError(f"{label}第 {block_number} 块分秒越界")
+        if not "\n".join(lines[2:]).strip():
+            raise ValueError(f"{label}第 {block_number} 块正文为空")
         if end_ms <= start_ms:
             raise ValueError(f"{label}第 {block_number} 块持续时间无效")
-        result.append(Subtitle(start_ms, end_ms, "\n".join(lines[2:])))
+        role = role_of(lines[1][-ROLE_MARKER_LENGTH:])
+        result.append(Subtitle(start_ms, end_ms, "\n".join(lines[2:]), role))
     return result
+
+
+def write_srt(path: Path, items: list[Subtitle]) -> None:
+    blocks = []
+    for idx, sub in enumerate(items, 1):
+        start_tc = ms_to_timecode(sub.start_ms).replace(".", ",")
+        end_tc = ms_to_timecode(sub.end_ms).replace(".", ",")
+        blocks.append(f"{idx}\n{start_tc} --> {end_tc}\n{sub.text}")
+    path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8-sig", newline="\r\n")
 
 
 def load_working_csv(path: Path) -> tuple[list[Entry], list[str]]:
@@ -375,12 +458,38 @@ def load_project_config(config_path: Path) -> dict[str, Any]:
     if not config_path.is_file():
         raise ValueError(f"找不到项目配置文件：{config_path}")
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
+        data = json.loads(config_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as error:
         raise ValueError(f"项目配置 JSON 无效：{error}") from error
     if not isinstance(data, dict):
         raise ValueError("项目配置 JSON 顶层必须是对象")
     return data
+
+
+CONFIG_NAME = "项目配置.json"
+
+
+class Layout:
+    """工程里各样东西放在哪里。现在的工程平铺在一个文件夹里；以前的放在“草稿”和“交付”里，名字也不同，照原来的位置读写。"""
+
+    def __init__(self, project_dir: Path) -> None:
+        self.root = root = Path(project_dir)
+        self.old = (root / "草稿").is_dir() and not (root / CONFIG_NAME).is_file()
+        base = root / "草稿" if self.old else root
+        self.config = base / CONFIG_NAME
+        self.notes = base / ("看片笔记与人物表.md" if self.old else "分析笔记.md")
+        self.evidence = base / "临时证据" if self.old else root / "画面截图"
+        self.reviews = self.evidence / "画面反查" if self.old else self.evidence
+        self.lint_report = self.evidence / "体检明细.md" if self.old else root / "检查报告.md"
+        self.backups = base / "历史备份"
+        self.adjacent_state = base / "同名字幕.sha256"
+        self.delivery = root / "交付" if self.old else root
+
+
+def config_root(config_path: Path) -> Path:
+    """项目配置属于哪个工程。"""
+    folder = config_path.expanduser().resolve(strict=False).parent
+    return folder.parent if folder.name == "草稿" else folder
 
 
 def resolve_project_path(project_dir: Path, raw: str | None) -> Path | None:

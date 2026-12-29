@@ -1,4 +1,4 @@
 interface:
   display_name: "口述影像脚本制作"
-  short_description: "中文口述影像全片制作、Diff保真修订、局部精修与SRT/LRC校验导出"
-  default_prompt: "Use $create-audio-description to create, revise, or patch a Chinese audio-description script (SRT and LRC) with read-only source protection, contact-sheet verification, lint checks, Diff-verified baseline fidelity, and strict candidate/authoritative separation without generating finished audio."
+  short_description: "中文口述影像制作、全片修订与定点精修，校验后直接导出 SRT"
+  default_prompt: "使用 $create-audio-description 根据原片制作自然、准确的中文口述影像脚本，检查对白避让和画面覆盖，直接导出 SRT。"

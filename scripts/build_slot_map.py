@@ -18,15 +18,16 @@ from _common import (  # noqa: E402
     resolve_project_path,
     timecode_to_ms,
     write_csv_rows,
+    Layout,
 )
 
 
 def slot_pacing_hint(duration_ms: int) -> str:
     if duration_ms < 1800:
-        return "极短·单动作短句"
+        return "短窗·抓核心动作"
     if duration_ms < 3500:
-        return "常规·单节拍精简"
-    return "较长·按拍拆条/可留白"
+        return "常规·写清神态与因果"
+    return "长窗·按拍分段或留白"
 
 
 def compute_slots(
@@ -55,8 +56,11 @@ def compute_slots(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-dir", type=Path, help="项目目录（自动读取项目配置）")
-    parser.add_argument("--dialogue-srt", type=Path, help="核准对白字幕 SRT")
+    parser.add_argument("--dialogue-srt", type=Path, help="校对字幕 SRT")
     parser.add_argument("--program-end", help="节目硬终点 HH:MM:SS.mmm")
+    parser.add_argument("--start", help="只显示片段起点之后的空档和对白")
+    parser.add_argument("--end", help="只显示片段终点之前的空档和对白")
+    parser.add_argument("--brief", action="store_true", help="按时序列出本段对白与空档，避免重复台词")
     parser.add_argument("--min-slot-ms", type=int, default=800, help="纳入空档地图的最短空档毫秒（默认 800）")
     parser.add_argument("--short-dialogue-ms", type=int, default=DEFAULT_SHORT_DIALOGUE_MS)
     parser.add_argument("--format", choices=("md", "csv"), default="md", help="输出格式（默认 md）")
@@ -68,7 +72,7 @@ def main() -> int:
     program_end_str = args.program_end
     if args.project_dir is not None:
         try:
-            config = load_project_config(args.project_dir / "草稿" / "项目配置.json")
+            config = load_project_config(Layout(args.project_dir).config)
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
             return 1
@@ -98,7 +102,27 @@ def main() -> int:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
-    slots = compute_slots(dialogue, program_end, max(1, args.min_slot_ms))
+    try:
+        start = timecode_to_ms(args.start) if args.start else 0
+        stop = timecode_to_ms(args.end) if args.end else program_end
+        if not 0 <= start < stop <= program_end:
+            raise ValueError("片段须位于节目时间内")
+    except ValueError as error:
+        parser.error(str(error))
+    dialogue = [d for d in dialogue if d.start_ms < stop and d.end_ms > start]
+    slots = compute_slots(dialogue, stop, max(1, args.min_slot_ms))
+    slots = [(max(start, s), e, prev, nxt) for s, e, prev, nxt in slots
+             if e - max(start, s) >= max(1, args.min_slot_ms)]
+    if args.brief:
+        if args.output or args.format == "csv":
+            parser.error("--brief 仅用于输出当前片段到终端，不与文件输出或 CSV 格式并用")
+        if not dialogue_srt:
+            print("未提供完整对白轨，空档仅为待核区间")
+        events = [(d.start_ms, d.end_ms, d.text.replace(chr(10), " / ")) for d in dialogue]
+        events.extend((s, e, "空档") for s, e, _, _ in slots)
+        for s, e, label in sorted(events):
+            print(f"{ms_to_timecode(s)}--{ms_to_timecode(e)} {label}")
+        return 0
     short_subs = [d for d in dialogue if (d.end_ms - d.start_ms) < args.short_dialogue_ms]
 
     if args.format == "csv":
