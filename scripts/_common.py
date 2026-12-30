@@ -178,6 +178,11 @@ def role_of(marker: str) -> str | None:
     return next((role for role, value in ROLE_MARKERS.items() if value == marker), None)
 
 
+def was_watched(mode: str) -> bool:
+    """笔记里的画面核查方式是否算看过。后面可以加说明，如“抽帧核查＋局部放大”；写明没做完的不算。"""
+    return mode.startswith(("连续观看", "抽帧核查")) and not re.search("未完成|未核|待", mode)
+
+
 def timecode_to_ms(value: str) -> int:
     match = TIMECODE_RE.fullmatch(value.strip())
     if not match:

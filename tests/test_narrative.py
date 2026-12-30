@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import lint_script
 from _common import Entry, Subtitle, ms_to_timecode
 from _narrative import narrative_checks
+from validate_and_export import report_visual_coverage
 
 
 def track(*lines):
@@ -42,6 +43,19 @@ class NarrativeTests(unittest.TestCase):
         self.assertEqual(len(g["关键事件用词"]), 1)
         self.assertIn("开关", g["关键事件用词"][0][1])
         self.assertNotIn("风扇", g["关键事件用词"][0][1])
+
+    def test_watched_ranges_with_extra_words(self):
+        items = track("阿秋举着风扇。", "阿秋偷笑。")
+        for mode in ("抽帧核查＋局部放大", "抽帧核查及局部放大", "连续观看（含放大）"):
+            notes = NOTES.replace("抽帧核查", mode)
+            self.assertIn("开关", narrative_checks(items, [], notes)["关键事件用词"][0][1])
+            with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+                (Path(tmp)/"草稿").mkdir()
+                (Path(tmp)/"草稿"/"看片笔记与人物表.md").write_text(notes, encoding="utf-8")
+                report_visual_coverage(Path(tmp), 5000, "new")
+            self.assertIn("VISUAL_RANGE_LOG=1", out.getvalue())
+        for mode in ("未核查", "抽帧核查未完成", "抽帧核查（待补）"):
+            self.assertFalse(narrative_checks(items, [], NOTES.replace("抽帧核查", mode))["关键事件用词"])
 
     def test_empty_or_bad_notes_are_nonfatal(self):
         self.assertFalse(any(narrative_checks([], [], NOTES.split("## 6")[0]).values()))

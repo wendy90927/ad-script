@@ -5,7 +5,7 @@ from bisect import bisect_right
 import re
 from pathlib import Path
 
-from _common import Layout, Entry, timecode_to_ms, ms_to_timecode
+from _common import Layout, Entry, timecode_to_ms, ms_to_timecode, was_watched
 from review_events import cue_risks
 
 # Look for a sequence of action-led cues, not merely the absence of a name.
@@ -72,7 +72,7 @@ def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str
     evidence = []
     checked_ranges = 0
     for row in table(notes, "## 6. 覆盖与关键事件"):
-        if len(row) < 4 or row[1] not in {"连续观看", "抽帧核查"}:
+        if len(row) < 4 or not was_watched(row[1]):
             continue
         if len(row) >= 7:
             for stamp in re.findall(r"反查@(\d{2,}:\d{2}:\d{2}\.\d{3})\s+\S", row[6]):

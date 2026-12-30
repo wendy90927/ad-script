@@ -52,6 +52,7 @@ from _common import (  # noqa: E402
     ms_to_lrc,
     ms_to_srt,
     ms_to_timecode,
+    was_watched,
     timing_risks, risk_summary, work_dir,
     DEFAULT_LINT_REF_CPS,
     reading_units,
@@ -1010,7 +1011,7 @@ def report_visual_coverage(root: Path | None, end_ms: int, mode: str) -> None:
     spans = []
     for row in section.splitlines():
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
-        if len(cells) < 7 or cells[1] not in {"连续观看", "抽帧核查"}:
+        if len(cells) < 7 or not was_watched(cells[1]):
             continue
         try:
             start, end = map(timecode_to_ms, (x.strip() for x in cells[0].split("--")))
