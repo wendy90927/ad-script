@@ -70,7 +70,7 @@ python scripts/review_events.py --project-dir "<工程>" --start 00:00:42.500 --
 
 ### 1.7 自动体检清单（不改文案）：`lint_script.py`
 ```powershell
-python scripts/lint_script.py --project-dir <片名-口述影像> [--names 角色甲,角色乙] [--ref-cps 7.0] [--long-units 28] [--max-clauses 3]
+python scripts/lint_script.py --project-dir <片名-口述影像> [--names 角色甲,角色乙] [--ref-cps 7.0] [--long-units 28] [--max-clauses 3] [--compact [--from HH:MM:SS.mmm]]
 ```
 只体检纯画面口述轨（无对白噪音），原有 12 类提示包括疑似主观心理词、转场套语、中文“他／她／它”同句多代词／连用／对白后首条代词、超长句／多分句（默认 `>=28` 单位或 `>=3` 分句且 `>=22` 单位）、**常见注水套话提醒**、极短窗口、**疑似暗空白（读完余空 >=3s）**、防读屏重读间距、疑似读不完并侵入下一条口述或下句对白（计入句内标点停顿，默认按 `7.0` 字/秒估算，仅超出显示窗的只计数不列出）、极短对白字幕、高密度 Top-N、角色点名索引。篇幅与密度提示不是删减依据，处理次序见 [导出前复核](quality-control.md)。
 
@@ -79,6 +79,8 @@ python scripts/lint_script.py --project-dir <片名-口述影像> [--names 角�
 第 16 类根据文案中容易误读的动作提示反查时间。覆盖表末列同一时段的反查记录可消除该提示。它只检查记录，无法证明画面事实。
 
 加 --compact 后每类风险只显示数量与最多两例，密度排序、点名索引和完整结果留在工程的检查报告.md。NARRATIVE_NAMES 和 KEYWORD_RANGES 分别是参与核对的称谓数和圈词区间数。零表示没有相应核对依据。按时间或风险类型定位其余问题，不要把省略显示理解为已通过。
+
+续写时再加 --from 续写起点，只看起点以后的条目，并全部列出，其中超长、暗空白和紧贴对白举两例，其余只列时间，极短对白只举两例。ROUND_DESCRIPTIONS 是起点以后的口述条数。检查报告.md 仍保存全稿清单，只有称谓核对从起点算起。
 
 ### 1.8 直接导出
 ```powershell

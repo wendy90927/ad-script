@@ -14,6 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _evidence import cache_key, remember, reuse
 from _common import Subtitle, load_srt, ms_to_timecode, timecode_to_ms, work_dir  # noqa: E402
 
+# 这些文件名只装声音。漏写 --audio-only 时也不能把画面或别的编码装进去：AI 服务器会当成坏文件拒收
+AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a", ".aac", ".opus", ".ogg", ".flac")
+
 PTS_TIME_RE = re.compile(r"pts_time:([0-9.]+)")
 RMS_RE = re.compile(r"lavfi\.astats\.Overall\.RMS_level=([\-0-9.]+)")
 PEAK_RE = re.compile(r"lavfi\.astats\.Overall\.Peak_level=([\-0-9.]+)")
@@ -172,6 +175,8 @@ def cmd_clip(args: argparse.Namespace) -> int:
         str(media_file),
     ]
     suffix = args.output.suffix.lower()
+    if suffix in AUDIO_SUFFIXES:
+        args.audio_only = True
     channels = 2 if args.full_quality else args.channels
     audio_bitrate = "96k" if args.full_quality else args.audio_bitrate
 
@@ -187,6 +192,8 @@ def cmd_clip(args: argparse.Namespace) -> int:
             command.extend(["-c:a", "aac", "-b:a", audio_bitrate])
         elif suffix in (".opus", ".ogg"):
             command.extend(["-c:a", "libopus", "-b:a", audio_bitrate])
+        elif suffix == ".flac":
+            command.extend(["-c:a", "flac"])
         else:
             command.extend(["-b:a", audio_bitrate])
     else:
@@ -273,7 +280,7 @@ def main() -> int:
     p_clip.add_argument("--start", required=True, help="起始时间 HH:MM:SS.mmm")
     p_clip.add_argument("--end", required=True, help="结束时间 HH:MM:SS.mmm")
     p_clip.add_argument("-o", "--output", type=Path, required=True, help="输出切片路径（推荐 .mp4 / .m4a / .mp3）")
-    p_clip.add_argument("--audio-only", action="store_true", help="仅提取音频（默认单声道低码率，大幅省流量与 Token）")
+    p_clip.add_argument("--audio-only", action="store_true", help="仅提取音频（默认单声道低码率，大幅省流量与 Token）；输出为 .m4a / .mp3 / .wav 等音频文件名时自动启用")
     p_clip.add_argument("--max-width", type=int, default=480, help="视频最大宽度像素，仅缩小不放大（默认 480；0 表示不缩放）")
     p_clip.add_argument("--fps", default="2", help="视频帧率（默认 2，动作戏可设 4 或 native）")
     p_clip.add_argument("--crf", type=int, default=30, help="H.264 压缩质量 CRF（默认 30，数值越大体积越小）")

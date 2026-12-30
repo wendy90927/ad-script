@@ -96,6 +96,9 @@ FILLER_PHRASES = [
 ]
 
 PRONOUN_RE = re.compile(r"[他她它]")
+# --from 时这几类只举两例，其余只列时间。Antigravity 的命令输出超过约 1 万字节会被截断，AI 又得另开文件。
+BRIEF_HEADINGS = ("## 4.", "## 7.", "## 8.", "## 10.")
+STAMP_RE = re.compile(r"\d{2,}:\d{2}:\d{2}\.\d{3}")
 
 
 def load_entries(path: Path) -> list[Entry]:
@@ -147,6 +150,17 @@ def has_intervening_dialogue(
     return False
 
 
+def in_round(line: str, heading: str, since_ms: int) -> bool:
+    """Whether a report line concerns cues written from since_ms on. Lines without a time are kept."""
+    stamps = [timecode_to_ms(s) for s in STAMP_RE.findall(line)]
+    if not stamps:
+        return True
+    # 第 8 类和区间写的是结束时间，上一轮末条正好在起点结束时不算本轮。
+    if heading.startswith("## 8.") or "--" in line.split("]")[0]:
+        return max(stamps) > since_ms
+    return max(stamps) >= since_ms
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_file", nargs="?", type=Path, help="纯口述工作表 CSV 或 SRT")
@@ -176,7 +190,17 @@ def main() -> int:
     parser.add_argument("--top-dense", type=int, default=15, help="列出语速密度最高的条目数（默认 15）")
     parser.add_argument("--names", help="逗号分隔的角色名，核对称谓并生成点名索引")
     parser.add_argument("--compact", action="store_true", help="每类提示显示两例，完整清单存为工程里的检查报告")
+    parser.add_argument("--from", dest="since", metavar="HH:MM:SS.mmm",
+                        help="续写起点，与 --compact 同用：只看这以后的条目，逐条列出或列出时间")
     args = parser.parse_args()
+    args.since_ms = 0
+    if args.since is not None:
+        if not args.compact:
+            parser.error("--from 需与 --compact 同用")
+        try:
+            args.since_ms = timecode_to_ms(args.since)
+        except ValueError as error:
+            parser.error(f"--from 时间无效：{error}")
     if args.compact and not args.project_dir:
         parser.error("--compact 需同时提供 --project-dir")
 
@@ -238,9 +262,13 @@ def main() -> int:
             report(args, input_file, descriptions, ordered_dialogue, dialogue_guard_ms)
         print(f"FULL_LINT={path}")
         print(f"DESCRIPTIONS={len(descriptions)} REF_CPS={args.ref_cps:g}")
+        if args.since is not None:
+            print(f"LINT_FROM={args.since} ROUND_DESCRIPTIONS="
+                  f"{sum(e.start_ms >= args.since_ms for e in descriptions)}")
         heading = ""
         count = 0
         examples = []
+        others = []
         for line in [*path.read_text(encoding="utf-8").splitlines(), "##"]:
             if line.startswith("NARRATIVE_NAMES="):
                 print(line)
@@ -249,12 +277,21 @@ def main() -> int:
                     print(f"{heading} 共 {count} 项")
                     for example in examples:
                         print(example[:140])
+                    if others:
+                        print("- 其余：" + "、".join(others))
                 heading = line.split("（")[0]
+                if args.since is not None and heading.startswith("## 9."):
+                    heading = "## 9. 口述估时"   # 原标题里的条数是全稿的
                 count = 0
                 examples = []
+                others = []
             elif heading and not heading.startswith(("## 11.", "## 12.")) and line.startswith("- ["):
-                if count < 2:
+                if args.since is not None and not in_round(line, heading, args.since_ms):
+                    continue
+                if count < 2 or (args.since is not None and not heading.startswith(BRIEF_HEADINGS)):
                     examples.append(line)
+                elif args.since is not None and not heading.startswith("## 10."):   # 极短对白不归口述改，不列
+                    others.append(STAMP_RE.search(line).group())
                 count += 1
     except OSError as error:
         print(f"error: 无法保存检查报告：{error}", file=sys.stderr)
@@ -491,7 +528,7 @@ def report(args, input_file, descriptions, ordered_dialogue, dialogue_guard_ms):
                 print(f"- [{item.start_text}]: {item.text}")
         print()
 
-    print_narrative_checks(descriptions, ordered_dialogue, args.project_dir, args.names)
+    print_narrative_checks(descriptions, ordered_dialogue, args.project_dir, args.names, args.since_ms)
     return 0
 
 

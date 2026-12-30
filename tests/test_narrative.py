@@ -119,6 +119,34 @@ class NarrativeTests(unittest.TestCase):
         clash = self.lint([(1000, 2800, text), (2850, 4000, "小梁回头。")], voices, "--compact")
         self.assertIn("[需复核]", clash)
 
+    def test_from_lists_only_this_round_in_full(self):
+        cues = [(i * 5000, i * 5000 + 900, f"旧稿第{i}次钻进小巷深处。") for i in range(3)]
+        cues += [(i * 5000, i * 5000 + 900, f"新稿第{i}次钻进小巷深处。") for i in range(3, 7)]
+        voices = [(i * 5000 + 950, i * 5000 + 1500, "谁？") for i in range(7)]
+        whole = self.lint(cues, voices, "--compact")
+        self.assertIn("旧稿", whole)
+        self.assertNotIn("新稿第6次", whole)
+        # 起点就是上一轮末条的结束时间，那一条不能算进来。
+        now = self.lint(cues, voices, "--compact", "--from", "00:00:10.900")
+        self.assertIn("ROUND_DESCRIPTIONS=4", now)
+        self.assertNotIn("旧稿", now)
+        for i in range(3, 7):
+            self.assertIn(f"新稿第{i}次", now)
+        self.assertIn("## 6. 极短窗口预警 共 4 项", now)
+        # 紧贴对白这一类举两例，其余只列时间（写的是结束时间）。
+        self.assertIn("- 其余：00:00:25.900、00:00:30.900", now)
+
+    def test_from_checks_names_again_in_this_round(self):
+        items = track("阿秋进门。", "阿宝坐下。", "阿宝起身。", "阿宝出门。")
+        found = narrative_checks(items, None, NOTES, since=4000)["称谓与点名"]
+        self.assertTrue(any(at == "00:00:04.000" and "共 2 条" in why for at, why in found), found)
+
+    def test_from_rejects_bad_use(self):
+        cue, voice = [(1000, 2800, "阿秋跑了。")], [(9000, 9900, "谁？")]
+        for extra in (("--from", "00:00:01.000"), ("--compact", "--from", "第3分钟")):
+            with patch.object(sys, "stderr", StringIO()), self.assertRaises(SystemExit):
+                self.lint(cue, voice, *extra)
+
     def test_guard_hint_offers_time_before_words(self):
         roomy = self.lint([(1000, 3000, "阿秋跑了。")], [(3050, 4000, "站住！")])
         self.assertIn("结束时间可直接提前", roomy)

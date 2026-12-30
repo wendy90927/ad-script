@@ -37,8 +37,10 @@ def names_list(value):
     return [n.strip() for n in re.split(r"[,，、]", value or "") if n.strip()]
 
 
-def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str = "", *, stats=None):
-    """Return groups of (location, reason). Inputs are sorted, pure description cues."""
+def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str = "", *, stats=None, since=0):
+    """Return groups of (location, reason). Inputs are sorted, pure description cues.
+
+    since limits the per-name checks, which report only the first hit, to cues from that time on."""
     actions, people, events = [], [], []
     groups = {"动作与指代": actions, "称谓与点名": people, "关键事件用词": events}
     roster = dict.fromkeys(names_list(names), 0)
@@ -51,13 +53,13 @@ def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str
         except ValueError:
             continue
         roster[name] = reveal
-        early = next((e for e in entries if e.start_ms < reveal and name in e.text), None)
+        early = next((e for e in entries if since <= e.start_ms < reveal and name in e.text), None)
         if early:
             people.append((early.start_text, f"核对是否提前使用“{name}”"))
         for alias in names_list(cells[4]):
             if alias == name or len(alias) < 2:
                 continue
-            hits = [e for e in entries if e.start_ms >= reveal and alias in e.text and name not in e.text]
+            hits = [e for e in entries if e.start_ms >= max(reveal, since) and alias in e.text and name not in e.text]
             if hits:
                 people.append((hits[0].start_text, f"“{name}”另称“{alias}”共 {len(hits)} 条，核对是否需要衔接"))
 
@@ -157,7 +159,7 @@ def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str
     return groups
 
 
-def print_narrative_checks(entries, dialogue, root, names):
+def print_narrative_checks(entries, dialogue, root, names, since=0):
     notes = ""
     if root:
         path = Layout(root).notes
@@ -168,7 +170,7 @@ def print_narrative_checks(entries, dialogue, root, names):
                 print("## 笔记读取")
                 print("- [跳过] 无法读取人物表和关键事件，请核对笔记编码或权限")
     stats = {}
-    checks = narrative_checks(entries, dialogue, notes, names, stats=stats)
+    checks = narrative_checks(entries, dialogue, notes, names, stats=stats, since=since)
     print(f"NARRATIVE_NAMES={stats['names']} KEYWORD_RANGES={stats['ranges']}")
     for index, (title, items) in enumerate(checks.items(), 13):
         print(f"## {index}. {title}（仅供复核，不自动修改）")
