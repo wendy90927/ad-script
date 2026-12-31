@@ -37,6 +37,25 @@ def names_list(value):
     return [n.strip() for n in re.split(r"[,，、]", value or "") if n.strip()]
 
 
+SHOWN = re.compile(r"大字|字幕|写着|写有|标着|印着|刻着|显示|招牌|胸牌|名牌|证件|屏幕上|署名|落款|信封|念出")
+
+
+def first_use_unheard(name, entries, dialogue, since=0):
+    """The first cue using a name the audience has not heard: not spoken before, not read out from the picture."""
+    if not re.search(r"[\u3400-\u9fff]{2}", name):
+        return None
+    first = next((e for e in entries if name in e.text), None)
+    if first is None or first.start_ms < since:
+        return None
+    lead = first.text[:first.text.find(name)]
+    if SHOWN.search(lead):
+        return None
+    spoken = {name, name[1:]} if len(name) == 3 else {name}
+    if any(d.start_ms < first.start_ms and any(s in d.text for s in spoken) for d in dialogue or []):
+        return None
+    return first
+
+
 def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str = "", *, stats=None, since=0):
     """Return groups of (location, reason). Inputs are sorted, pure description cues.
 
@@ -56,6 +75,10 @@ def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str
         early = next((e for e in entries if since <= e.start_ms < reveal and name in e.text), None)
         if early:
             people.append((early.start_text, f"核对是否提前使用“{name}”"))
+        else:
+            unheard = first_use_unheard(name, entries, dialogue, since)
+            if unheard:
+                people.append((unheard.start_text, f"听众还没听到“{name}”，核对名字从哪里来，系列角色除外"))
         for alias in names_list(cells[4]):
             if alias == name or len(alias) < 2:
                 continue

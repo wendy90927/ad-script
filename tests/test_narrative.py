@@ -33,7 +33,7 @@ class NarrativeTests(unittest.TestCase):
         self.assertTrue(groups["关键画面反查"])
         self.assertFalse(groups["关键事件用词"])
         checked = NOTES.replace("→〔开关〕 | | | |", "→〔开关〕 | | | 反查@00:00:02.250 阿秋偷笑后按开关 |")
-        self.assertFalse(any(narrative_checks(items, [], checked).values()))
+        self.assertFalse(any(narrative_checks(items, [Subtitle(1000, 1900, "阿秋！")], checked).values()))
         outside = checked.replace("反查@00:00:02.250", "反查@00:00:00.500")
         self.assertTrue(narrative_checks(items, [], outside)["关键画面反查"])
         items = track("阿秋举着风扇。", "男孩偷笑。", "开关响了。")
@@ -56,6 +56,18 @@ class NarrativeTests(unittest.TestCase):
             self.assertIn("VISUAL_RANGE_LOG=1", out.getvalue())
         for mode in ("未核查", "抽帧核查未完成", "抽帧核查（待补）"):
             self.assertFalse(narrative_checks(items, [], NOTES.replace("抽帧核查", mode))["关键事件用词"])
+
+    def test_name_on_screen_is_not_heard_until_read_out(self):
+        notes = "## 1. 人物与称谓表\n| 刘培强 | 00:00:01.000 | | | | |\n"
+        def heard(lines, voices=()):
+            found = narrative_checks(track(*lines), [Subtitle(1000, 1900, v) for v in voices], notes)["称谓与点名"]
+            return [at for at, why in found if "还没听到" in why]
+        # 画面上打出了名字，口述没念，或先用名字、后念大字，都要提示
+        self.assertEqual(heard(["两人走来。", "刘培强走向破楼。"]), ["00:00:02.000"])
+        self.assertEqual(heard(["两人走来。", "刘培强站在碑前，画面打出大字，刘培强。"]), ["00:00:02.000"])
+        # 口述念过，或对白叫过（只叫名、不带姓也算），就不提示
+        self.assertEqual(heard(["两人走来。", "大字，刘培强，就是年轻人。", "刘培强蹲下。"]), [])
+        self.assertEqual(heard(["两人走来。", "刘培强蹲下。"], ["我带培强来看你们"]), [])
 
     def test_empty_or_bad_notes_are_nonfatal(self):
         self.assertFalse(any(narrative_checks([], [], NOTES.split("## 6")[0]).values()))
