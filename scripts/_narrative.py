@@ -5,7 +5,7 @@ from bisect import bisect_right
 import re
 from pathlib import Path
 
-from _common import Layout, Entry, timecode_to_ms, ms_to_timecode, was_watched
+from _common import Layout, Entry, notes_section, timecode_to_ms, ms_to_timecode, was_watched
 from review_events import cue_risks
 
 # Look for a sequence of action-led cues, not merely the absence of a name.
@@ -28,13 +28,25 @@ MARK = re.compile(r"〔([^〔〕]+)〕")
 
 
 def table(body, title):
-    for line in body.partition(title)[2].split("\n## ", 1)[0].splitlines():
+    for line in notes_section(body, title).splitlines():
         if line.lstrip().startswith("|"):
             yield [s.strip() for s in line.strip().strip("|").split("|")]
 
 
 def names_list(value):
     return [n.strip() for n in re.split(r"[,，、]", value or "") if n.strip()]
+
+
+# AI 常在时间后面加说明，如“00:01:14.675（同事称老郑）”，只取时间；没有时间的（如“无”）不参与核对
+HEARD_AT = re.compile(r"(\d{2,}:\d{2}:\d{2})(\.\d{3})?")
+
+
+def heard_at(cell):
+    found = HEARD_AT.search(cell)
+    try:
+        return timecode_to_ms(found[1] + (found[2] or ".000")) if found else None
+    except ValueError:
+        return None
 
 
 SHOWN = re.compile(r"大字|字幕|写着|写有|标着|印着|刻着|显示|招牌|胸牌|名牌|证件|屏幕上|署名|落款|信封|念出")
@@ -63,22 +75,22 @@ def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str
     actions, people, events = [], [], []
     groups = {"动作与指代": actions, "称谓与点名": people, "关键事件用词": events}
     roster = dict.fromkeys(names_list(names), 0)
-    for cells in table(notes, "## 1. 人物与称谓表"):
+    for cells in table(notes, "人物与称谓表"):
         if len(cells) < 5 or not cells[0] or cells[0] in {"核准称谓", "（待填写）", "---"}:
             continue
         name = cells[0]
-        try:
-            reveal = timecode_to_ms(cells[1])
-        except ValueError:
+        reveal = heard_at(cells[1])
+        if reveal is None:
             continue
         roster[name] = reveal
         early = next((e for e in entries if since <= e.start_ms < reveal and name in e.text), None)
         if early:
             people.append((early.start_text, f"核对是否提前使用“{name}”"))
         else:
-            unheard = first_use_unheard(name, entries, dialogue, since)
+            # 填 00:00:00.000 的是前文已经点过名的人和系列角色，听众一开始就知道
+            unheard = first_use_unheard(name, entries, dialogue, since) if reveal else None
             if unheard:
-                people.append((unheard.start_text, f"听众还没听到“{name}”，核对名字从哪里来，系列角色除外"))
+                people.append((unheard.start_text, f"听众还没听到“{name}”，核对名字从哪里来"))
         for alias in names_list(cells[4]):
             if alias == name or len(alias) < 2:
                 continue
@@ -94,7 +106,7 @@ def narrative_checks(entries: list[Entry], dialogue, notes: str = "", names: str
         ends.append(latest)
     evidence = []
     checked_ranges = 0
-    for row in table(notes, "## 6. 覆盖与关键事件"):
+    for row in table(notes, "覆盖与关键事件"):
         if len(row) < 4 or not was_watched(row[1]):
             continue
         if len(row) >= 7:

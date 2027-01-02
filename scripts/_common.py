@@ -120,20 +120,8 @@ EXCEPTION_TYPES = {"获批提前", "获批延后补述", "获批语音轻压对�
 REVISION_CHANGE_TYPES = {"改写", "拆分", "合并", "新增", "删除"}
 MEASURED_READING_METHODS = {"人工秒表实测", "指定配音者实测", "项目TTS实测"}
 
-GENRE_PRESETS = {
-    "drama": {
-        "name": "剧情片／剧集",
-        "focus": "对白较密；优先主角核心动作、人物关系与微表情、进出切换；旁人反应来不及可让位；对白前口述自然交代非在场说话人。",
-    },
-    "animation": {
-        "name": "动画／喜剧",
-        "focus": "多人互动和动作反转优先点名，追踪视线对象、神态与动作结果。保留笑点铺垫，按揭示点拆条，给音效留白。",
-    },
-    "documentary": {
-        "name": "纪录片／科教",
-        "focus": "旁白与信息文字密集；优先画面文字、地名时间卡、数据图表、操作步骤与前后因果，不重复旁白已完整说明的解说内容。",
-    },
-}
+# 只记片型名称，写法在 references/genre-guidelines.md，不在这里另写一份
+GENRES = {"drama": "剧情片／剧集", "animation": "动画／喜剧", "documentary": "纪录片／科教"}
 
 DEFAULT_READING_BUFFER_MS = 200
 DEFAULT_LONG_GAP_MS = 3000
@@ -181,6 +169,12 @@ def role_of(marker: str) -> str | None:
 def was_watched(mode: str) -> bool:
     """笔记里的画面核查方式是否算看过。后面可以加说明，如“抽帧核查＋局部放大”；写明没做完的不算。"""
     return mode.startswith(("连续观看", "抽帧核查")) and not re.search("未完成|未核|待", mode)
+
+
+def notes_section(body: str, title: str) -> str:
+    """笔记里某一节的正文。只认标题，不认序号：以前的模板多一节，覆盖表的序号不同。"""
+    head = re.search(rf"^## \d+\. {re.escape(title)}.*$", body, re.M)
+    return re.split(r"^## ", body[head.end():], maxsplit=1, flags=re.M)[0] if head else ""
 
 
 def timecode_to_ms(value: str) -> int:
@@ -341,6 +335,19 @@ def write_csv_rows(path: Path, headers: list[str], rows: list[list[Any]] | None 
             writer.writerows(rows)
 
 
+def split_joined_cues(lines: list[str]) -> list[list[str]]:
+    """一块里有几个时间码行的，是条目之间少了空行，分成几条，规则与桌面版读字幕的相同。
+    紧挨在下一个时间码行前面的单独一行数字是那一条的序号；没有序号的补一个。"""
+    rows = [i for i, line in enumerate(lines) if SRT_RANGE_RE.fullmatch(line.strip())]
+    if len(rows) < 2 or rows[0] != 1:
+        return [lines]
+    starts = [0]
+    for row in rows[1:]:
+        starts.append(row - 1 if lines[row - 1].strip().isdigit() else row)
+    blocks = ["\n".join(lines[a:b]).rstrip().split("\n") for a, b in zip(starts, starts[1:] + [len(lines)])]
+    return [block if block[0].strip().isdigit() else ["0", *block] for block in blocks]
+
+
 def load_srt(path: Path, label: str = "原字幕", allow_empty: bool = False) -> list[Subtitle]:
     if not path.is_file():
         raise ValueError(f"找不到{label}：{path}")
@@ -350,8 +357,8 @@ def load_srt(path: Path, label: str = "原字幕", allow_empty: bool = False) ->
             return []
         raise ValueError(f"{label}为空：{path}")
     result: list[Subtitle] = []
-    for block_number, block in enumerate(re.split(r"\n{2,}", raw), 1):
-        lines = block.splitlines()
+    blocks = [cue for block in re.split(r"\n{2,}", raw) for cue in split_joined_cues(block.splitlines())]
+    for block_number, lines in enumerate(blocks, 1):
         if len(lines) < 3 or not lines[0].strip().isdigit():
             raise ValueError(f"{label}第 {block_number} 块格式错误")
         match = SRT_RANGE_RE.fullmatch(lines[1].strip())
@@ -399,6 +406,9 @@ def load_working_csv(path: Path) -> tuple[list[Entry], list[str]]:
 
     for index, row in enumerate(reader, 1):
         row_number = index + 1
+        if None in row:   # 多出来的列会被读取程序丢掉，文字就少了一截
+            errors.append(f"第 {row_number} 行多了一列，多出的是“{','.join(row[None])[:40]}”。"
+                          "文案里有半角逗号时改成全角，或给整格文案加上双引号")
         start_text = (row["开始时间"] or "").strip()
         end_text = (row["结束时间"] or "").strip()
         spoken_text = (row["口述文案"] or "").replace("\r\n", "\n").replace("\r", "\n")

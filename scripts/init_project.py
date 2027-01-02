@@ -19,7 +19,7 @@ from _common import (  # noqa: E402
     DEFAULT_LONG_GAP_MS,
     DEFAULT_MAX_SYNC_ADVANCE_MS,
     DEFAULT_READING_BUFFER_MS,
-    GENRE_PRESETS,
+    GENRES,
     READING_HEADERS,
     REVISION_CHANGE_HEADERS,
     ROLE_DESCRIPTION,
@@ -126,9 +126,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--genre",
-        choices=tuple(GENRE_PRESETS.keys()),
+        choices=tuple(GENRES),
         default="drama",
-        help="片型风格预设：drama 剧情剧集 / animation 动画喜剧 / documentary 纪录片科教",
+        help="片型，记在制作进度里：drama 剧情剧集 / animation 动画喜剧 / documentary 纪录片科教",
     )
     parser.add_argument(
         "--source-language",
@@ -455,7 +455,6 @@ def main() -> int:
             newline="\n",
         )
 
-        genre_info = GENRE_PRESETS[args.genre]
         mode_names = {
             "new": "全片新制（new）",
             "revision": "全片修订（revision）",
@@ -479,7 +478,7 @@ def main() -> int:
             "",
             f"- 原片只读路径：`{source_media}`",
             f"- 项目模式：{mode_names[args.project_mode]}",
-            f"- 片型预设：{genre_info['name']}（{genre_info['focus']}）",
+            f"- 片型：{GENRES[args.genre]}",
             f"- 原片语言：{lang_labels[args.source_language]}",
             f"- 双轨混轨开关：{mix_desc}",
             f"- 交付格式：SRT（主交付）{'+ LRC' if args.export_lrc else '（已关闭 LRC）'}；默认文件名前缀 `{title}_口述影像`",
@@ -494,8 +493,6 @@ def main() -> int:
             f"- 只读内容基线：{f'`{project_baseline.name}`（SHA-256 `{baseline_hash}`）' if baseline_hash else '不适用（新制项目）'}",
             f"- 纯画面口述轨：`{working_csv.name}`（三列精简格式，当前 {len(initial_rows)} 条）",
             f"- 分析笔记：`{notes_md.name}`",
-            f"- 特殊口述记录（有内容才建）：`{exception_csv.name}`",
-            f"- 关键原声记录（有内容才建）：`{sound_csv.name}`",
         ]
         if export_dialogue_rel:
             state_lines.append(
@@ -510,16 +507,15 @@ def main() -> int:
         state_lines.extend(
             [
                 "",
-                "## 复核进度与待定事项",
+                "## 复核进度",
                 "- 看听核验：" + ("待全片分段核对" if args.project_mode != "patch" else "仅核对指定修改区间（不冒充全片重看）"),
-                "- 自动体检（lint_script）与节奏试读：待完成",
+                "- 自动体检（lint_script）：待完成",
                 "- 脱离画面连读与关键事件查漏（注明听音或文本推演）：待完成",
-                "- 用户暂缓／待确认事项：无",
                 "",
                 "## 续作摘要",
                 "- 已核验至 / 已写至 / 下一步：尚未开始",
                 "- 场景、人物称谓、局面变化、关键物件与未揭示线索：待记录",
-                "- 接缝、未完成动作、声画风险及字幕策略：待记录",
+                "- 接缝、未完成动作、待确认的疑点及字幕策略：待记录",
             ]
         )
         state_md.write_text("\n".join(state_lines) + "\n", encoding="utf-8", newline="\n")
@@ -542,8 +538,6 @@ def main() -> int:
     if keep_subtitles:
         print(f"BASELINE_SUBTITLES_KEPT={len(foreign_dialogue_items)}")
     print(f"NOTES={notes_md}")
-    print(f"EXCEPTION_AUDIT={exception_csv}")
-    print(f"SOUND_AUDIT={sound_csv}")
     if baseline_hash:
         print(f"BASELINE_SRT={project_baseline}")
         print(f"REVISION_CHANGE_AUDIT={revision_csv}")

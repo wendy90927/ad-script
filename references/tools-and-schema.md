@@ -1,126 +1,143 @@
-# 脚本工具与记录表说明
+# 脚本工具与记录表
 
-> 查阅用，不必通读。常用命令在入口第 3、4 节，这里是全部脚本的参数、记录表表头和交付格式。
+查阅用，不必通读。常用命令在入口第 3、4 节，这里是各脚本的其余参数、记录表格式和输出的含义。每个脚本都可以加 `--help` 看全部参数。
 
----
+## 1. 脚本
 
-## 1. 工具脚本速查（均共享 `scripts/_common.py`）
+### 1.1 检查媒体：inspect_media.py
 
-### 1.1 检查媒体信息：`inspect_media.py`
 ```powershell
-python scripts/inspect_media.py <原片路径> [--raw]
+python scripts/inspect_media.py "<原片>" [--raw]
 ```
-默认输出精简中文摘要（总时长 `HH:MM:SS.mmm`、分辨率、帧率、音轨、内嵌字幕流）；`--raw` 输出原始 `ffprobe` JSON。
 
-### 1.2 初始化双轨项目：`init_project.py`
+打印时长、分辨率、帧率、音轨和内嵌字幕。`--raw` 输出完整的 ffprobe JSON。
+
+### 1.2 建工程：init_project.py
+
 ```powershell
-# 全片新制（省略 --workspace-root 默认建在原片目录内并开启原片旁同名 SRT 自动同步；纯外语片用 non-zh，中外混语片用 mixed 并可传 --foreign-dialogue-srt；默认只导出 SRT）
-python scripts/init_project.py <原片> [--workspace-root <根目录>] --program-end HH:MM:SS.mmm --genre drama --source-language zh|non-zh|mixed [--dialogue-srt <全片对白.srt>] [--foreign-dialogue-srt <外文译文.srt>]
+# 全片新制
+python scripts/init_project.py "<原片>" [--workspace-root "<根目录>"] --program-end HH:MM:SS.mmm --genre drama --source-language zh|non-zh|mixed [--dialogue-srt "<全片对白.srt>"] [--foreign-dialogue-srt "<外文译文.srt>"]
 
-# 全片修订（revision）或局部精修（patch）——自动剔除对白并预填纯口述轨
-python scripts/init_project.py <原片> [--workspace-root <根目录>] --program-end HH:MM:SS.mmm --project-mode patch --baseline-srt <只读基线.srt> [--dialogue-srt <对白.srt>]
+# 全片修订（revision）或局部精修（patch），自动分开对白，并把旧稿的口述填进工作表
+python scripts/init_project.py "<原片>" [--workspace-root "<根目录>"] --program-end HH:MM:SS.mmm --project-mode patch --baseline-srt "<只读基线.srt>" [--dialogue-srt "<对白.srt>"]
 ```
-省略 `--workspace-root` 时，项目直接建在 `<原片目录>/<片名或简写>口述影像工程/<集数或原片名>/`（例如 `示例剧集口述影像工程/02/`；片名较长时传 `--engineering-dir <简写>口述影像工程`），自动把原片旁原有同名字幕校验后复制到 `<项目目录>/原始字幕/` 永久只读留底（导入为 `校对字幕.srt` 时默认自动清理常见下载站推广广告，可用 `--no-clean-subtitle-ads` 关闭），并在 `项目配置.json` 中默认开启 `sync_candidate_to_source_dir` 与 `sync_delivery_to_source_dir`（可用 `--no-sync-to-source-dir` 关闭）。
 
-桌面版加 `--in-place`，工程直接建在 `--workspace-root` 里，不套文件夹。工程文件都在同一层，见 [工程流程](workflow-and-modes.md)。
+- 桌面版加 `--in-place`，工程直接建在 `--workspace-root` 里，见 [工程流程](workflow-and-modes.md)。
+- 独立运行省略 `--workspace-root` 时，工程建在 `<原片目录>/<片名或简写>口述影像工程/<集数或原片名>/`，名字太长可用 `--engineering-dir` 指定。这时默认开启原片旁同名 SRT 的同步，用 `--no-sync-to-source-dir` 关闭。原片旁原有的字幕会先复制到“原始字幕”留底。
+- 导入对白字幕时会清掉常见的下载站广告，用 `--no-clean-subtitle-ads` 关闭。
 
-### 1.3 生成空档地图：`build_slot_map.py`
+### 1.3 空档地图：build_slot_map.py
+
+入口的命令加了 `--start`、`--end` 和 `--brief`，只列本段的对白和空档。跨边界的对白保留真实起止，空档裁到本段。短于 0.8 秒的空档不列，要看时用 `--min-slot-ms` 调小。没有对白轨时，空档仅供定位。
+
+### 1.4 联系表：extract_contact_sheet.py
+
+通看和放大的用法见入口，选帧和分页的看法见 [选帧和看图](visual-analysis.md)。一次命令只截一个区间。
+
+- `--fps` 可用 `adaptive`、固定帧率或 `native`。不写时固定每秒 2 帧，每格宽 360 像素。
+- `--columns` 默认 4 列，`--max-frames` 限制每页或单张的格数，默认 64。
+- 提示选中画面过多时，缩短区间。
+
+### 1.5 响声和切片：analyze_audio.py
+
 ```powershell
-python scripts/build_slot_map.py --project-dir <片名-口述影像> -o <工程/空档地图.md>
+# 找对白以外的突然响声
+python scripts/analyze_audio.py peaks "<原片>" --dialogue-srt "<校对字幕.srt>" [--start HH:MM:SS.mmm --end HH:MM:SS.mmm] [--threshold-db -14]
+
+# 截一段声音来听，用 .m4a 或 .mp3，每分钟约 240 KB
+python scripts/analyze_audio.py clip "<原片>" --start 00:14:34.000 --end 00:15:34.000 -o "<工程>/画面截图/对白段.m4a"
+
+# 截一小段带原声的视频，默认宽 480 像素、每秒 2 帧
+python scripts/analyze_audio.py clip "<原片>" --start 00:14:34.000 --end 00:14:46.000 -o "<工程>/画面截图/院中冲突.mp4" [--fps 4] [--max-width 720]
 ```
-按对白字幕自动列出全片所有可用无对白空档（起止时间、时长、**篇幅节奏提示**与前后紧邻台词原文），同时预警 `< 800ms` 极短对白字幕（防一闪而过漏读）。
 
-加 --start、--end 与 --brief 可只显示当前段对白和空档。跨边界对白保留真实起止，空档裁到本段。无对白轨时空档仅供定位。
+每次最多 120 秒。要分辨左右声道时加 `--channels 2`，极短的精查片段可用 `--full-quality`。
 
-### 1.4 抽取带时间码联系表：`extract_contact_sheet.py`
+### 1.6 SRT 转口述表：srt_to_csv.py
+
 ```powershell
-python scripts/extract_contact_sheet.py <原片> --start 00:08:34.000 --end 00:08:46.000 -o <工程/画面截图/片段.jpg> [--fps 2] [--tile-width 360] [--quality 6]
+python scripts/srt_to_csv.py "<稿子.srt>" -o "<输出.csv>" [--exclude-dialogue-srt "<对白.srt>"] [--dialogue-output "<译文.srt>"] [--overwrite]
 ```
-通看使用入口示例的 --fps adaptive，默认 overview 密度，单次最多 180 秒。每轮要放大细看的几处加 --density full --tile-width 480 --columns 3，单次最多 120 秒。独立脚本不指定帧率时沿用固定 2 fps。自适应模式调用 FFmpeg 分析并拼图，每格默认宽 320 像素，每页默认 4 列、最多 6 行（24 格）。--max-frames 在自适应模式限制每页容量，固定模式限制单张容量。定频与 native 模式每格默认宽 360 像素。JPEG 质量参数默认为 6。单次最多 1400 个选中帧。连续帧合并区间，离散条件平衡分组。长滤镜优先使用临时文件，失败则按整页分批回查帧时间和页数。具体见 [选帧与局部精查](visual-analysis.md)。
 
-自适应拼图与 clip 在指定输出旁写入 .adcache.json。相同路径、源文件标识、大小、修改时间、工具和参数一致且输出摘要核对通过才复用。清单保存本次页名、时间点等信息，留在工作区。缺页、内容变化或 --refresh 会触发重新生成。刷新或换参数后，仅在新图成功写入后清理上一版清单中多出且摘要相符的分页。手改或无归属证明的旧图不主动删除。文件信息不能替代对原片版本的确认。
+带类型标记的稿子按标记分开，加 `--dialogue-output` 把译文另存为不带标记的 SRT。没有标记的，靠 `--exclude-dialogue-srt` 逐条比对。原稿时间有重叠时会提醒。
 
-### 1.5 原声尖峰雷达 & 低体积切片提取：`analyze_audio.py`
-```powershell
-# 扫描非对白区间内的显著音量尖峰（纯本地 0 流量，定位撞击、碎裂、叫声、口哨等声响时间点）
-python scripts/analyze_audio.py peaks <原片> --dialogue-srt <校对字幕.srt> [--start HH:MM:SS.mmm --end HH:MM:SS.mmm] [--threshold-db -14]
-
-# 提取低体积纯音频切片听审（默认单声道 32k，推荐 .m4a / .mp3，每分钟约 240 KB；.wav 自动降采样为 16kHz 单声道）
-python scripts/analyze_audio.py clip <原片> --start 00:14:34.000 --end 00:15:34.000 -o <工程/画面截图/对白段.m4a> --audio-only
-
-# 按需在任意区间截取瘦身带原声小视频（默认限宽 480px、2fps、crf 30、单声道 32k、单次 <=120s）
-python scripts/analyze_audio.py clip <原片> --start 00:14:34.000 --end 00:14:46.000 -o <工程/画面截图/院中冲突.mp4> [--fps 4] [--max-width 720] [--full-quality]
-```
-默认开启 AI 审片瘦身档（`PROFILE=ai-review-slim`）与 `--max-seconds 120` 保护，防止误切高码率长视频烧爆 VPN 流量与 Token；输出同步打印 `SIZE_KB`。极少数需核验左右声道或微小细节的极短片段，可显式传 `--channels 2`、`--max-width 720` 或 `--full-quality`。
-
-### 1.6 SRT 转三列纯口述表：`srt_to_csv.py`
-```powershell
-python scripts/srt_to_csv.py <混合或纯口述.srt> -o <输出.csv> [--exclude-dialogue-srt <对白.srt>] [--dialogue-output <译文.srt>] [--overwrite]
-```
-一键剥离对白，提取干净的 3 列纯画面口述轨并预警原 SRT 时间重叠。带类型标记的按标记分，加 --dialogue-output 把其中的译文另存为不带标记的 SRT。没有标记的，靠 --exclude-dialogue-srt 逐条比对。
-
-### 关键事件局部反查
+### 1.7 局部反查：review_events.py
 
 ```powershell
-python scripts/review_events.py --project-dir "<工程>" --start 00:00:30.000 --end 00:01:00.000
 python scripts/review_events.py --project-dir "<工程>" --start 00:00:42.500 --end 00:00:43.500 --exact
+python scripts/review_events.py --project-dir "<工程>" --start 00:00:30.000 --end 00:01:00.000
 ```
 
-平时用 --exact 核对有疑问的瞬间，不知道该看哪里才用自动模式。自动模式每次最多 60 秒，使用配置的 source_media 和画面口述 CSV。只为两个优先区间生成反查图，其他候选显示 ALSO_CHECK。每段最长三秒，最多等距展示 12 帧。--exact 直接按指定起止读取原素材，不依赖文案，最多三秒，每页最多 8 帧。SHOWN 为实际展示帧数与区间帧数。自动模式每格宽 480，精查每格宽 768，按打印的路径打开。输出与校验缓存位于工程的画面截图，复核_开头的是自动模式，逐帧_开头的是 --exact，后面是起止时间。缓存只复用图像，不代表核查完成。工作表、原片和导出结果保持不变。严格使用本轮时间轴，patch 和续写只修改授权范围。
+`--exact` 直接截出指定的区间，最多三秒，列出全部原有帧。不加时自动找候选，每次最多 60 秒，只给两个优先区间制图，其余显示 ALSO_CHECK。SHOWN 是展示的帧数和区间的总帧数。什么时候用哪一种，见 [放大以后怎么查](visual-analysis.md)。
 
-### 1.7 自动体检清单（不改文案）：`lint_script.py`
+### 1.8 体检：lint_script.py
+
 ```powershell
-python scripts/lint_script.py --project-dir <片名-口述影像> [--names 角色甲,角色乙] [--ref-cps 7.0] [--long-units 28] [--max-clauses 3] [--compact [--from HH:MM:SS.mmm]]
+python scripts/lint_script.py --project-dir "<工程>" --compact --from HH:MM:SS.mmm [--names 角色甲,角色乙]
+python scripts/lint_script.py "<稿子.srt>" --dialogue-srt "<对白.srt>"
 ```
-只体检纯画面口述轨（无对白噪音），原有 12 类提示包括疑似主观心理词、转场套语、中文“他／她／它”同句多代词／连用／对白后首条代词、超长句／多分句（默认 `>=28` 单位或 `>=3` 分句且 `>=22` 单位）、**常见注水套话提醒**、极短窗口、**疑似暗空白（读完余空 >=3s）**、防读屏重读间距、疑似读不完并侵入下一条口述或下句对白（计入句内标点停顿，默认按 `7.0` 字/秒估算，仅超出显示窗的只计数不列出）、极短对白字幕、高密度 Top-N、角色点名索引。篇幅与密度提示不是删减依据，处理次序见 [导出前复核](quality-control.md)。
 
-第 13–15 类提示供叙事复核。疑似动作残句、对白后省主语，或连续三条以动作开头且附近没有角色、有不止一个角色时，查行动者和对象。工程自动读取“分析笔记.md”第一节的称谓、可用时间和别称，第六节覆盖表第四列的〔关键短词/同义词〕。在该行区间与口述有交集时按字面查找。用 --names 可补充本段角色或单独检查无工程的口述稿。检查混合 SRT 时带上对应 --dialogue-srt 以剥离匹配的对白。点名后连续五条未见已知称谓会提示复核，遇对白或五秒以上间隔重新计数。这些是本地提示参数。角色离场、空镜、自然承接和同义改写都可保留。程序无法从文字证明视线、因果、原声或时机正确。
+第二条不用工程，只检查一份稿子。体检只提示，不改稿，各类提示怎样处理见 [导出前复核](quality-control.md)。
 
-第 16 类根据文案中容易误读的动作提示反查时间。覆盖表末列同一时段的反查记录可消除该提示。它只检查记录，无法证明画面事实。
+- `--compact` 每类只列数量和两例，完整清单存为工程里的“检查报告.md”。再加 `--from`，只看这个时间以后的条目，并全部列出，其中超长、暗空白和紧贴对白举两例，其余只列时间，极短对白只举两例。ROUND_DESCRIPTIONS 是这个时间以后的口述条数。
+- 称谓核对用分析笔记的“人物与称谓表”，关键事件核对用“覆盖与关键事件”表第四列的〔圈词〕，在这一行的时间范围内按字面查找。没有工程时用 `--names` 给出角色名。
+- NARRATIVE_NAMES 和 KEYWORD_RANGES 是参与核对的称谓数和圈词区间数。零表示没有可核对的内容，不表示通过。
+- “关键画面反查”只看覆盖表末列有没有邻近的反查记录，无法证明画面事实。程序也判断不了视线、因果、原声和时机对不对。
+- 估时默认按每秒 7 个字，加上标点停顿，用 `--ref-cps` 调整。
 
-加 --compact 后每类风险只显示数量与最多两例，密度排序、点名索引和完整结果留在工程的检查报告.md。NARRATIVE_NAMES 和 KEYWORD_RANGES 分别是参与核对的称谓数和圈词区间数。零表示没有相应核对依据。按时间或风险类型定位其余问题，不要把省略显示理解为已通过。
+### 1.9 导出：validate_and_export.py
 
-再加 --from 起点（续写填续写起点，从头写填 00:00:00.000），只看起点以后的条目，并全部列出，其中超长、暗空白和紧贴对白举两例，其余只列时间，极短对白只举两例。ROUND_DESCRIPTIONS 是起点以后的口述条数。检查报告.md 仍保存全稿清单，只有称谓核对从起点算起。
+桌面版和续写用入口第 4 节的命令。独立运行：
 
-### 1.8 直接导出
 ```powershell
 python scripts/validate_and_export.py --project-dir "<工程>" --no-lrc --no-sync-to-source-dir
 ```
-桌面版使用 [入口中的导出命令](../SKILL.md) 及 [软件任务规则](workflow-and-modes.md)。--compact 只缩短常规清单，保留硬错误与统计。字幕里的中文变成一串问号或替换符时会报错，按提示的时间对照原字幕改回来。用脚本改写含中文的文件时，把脚本存成 UTF-8 文件再运行，不经 PowerShell 管道传给 python。
 
-独立运行默认写入工程文件夹。可指定 --output-dir 与 --export-basename。桌面版保持关闭同步，独立运行省略同步选项会沿用工程配置。--export-lrc 可额外输出歌词格式。旧参数 --export-kind authoritative 等同直接导出，显式 candidate 仅用于内部预览。旧 promote.py 保留命令兼容性，直接调用校验导出，不登记接受记录。
+- 默认写进工程文件夹，可用 `--output-dir` 和 `--export-basename` 改。省略同步选项时按工程配置。`--export-lrc` 另存歌词格式。
+- 提示中文变成问号或乱码时，按给出的时间对照原字幕改回来。
+- 以前的 `--export-kind authoritative` 和 promote.py 仍可用，等同直接导出。`--export-kind candidate` 只用于预览。
 
-## 2. 记录表表头规范（统一时间戳锚定）
+## 2. 记录表
 
-### 2.1 纯画面口述工作表（核心必填，极简 3 列；兼容旧 5 列）
-- 表头：`开始时间,结束时间,口述文案`
-- 规则：只写画面口述，不混入对白；按开始时间严格升序且不重复；`HH:MM:SS.mmm`；单行、无分类前缀、自然句末标点（含 `。！？!?…"”’」』）)》】—.`）；不越过硬终点；与对白显示时间零重叠。顺序号与毫秒时长在导出时自动计算。
+时间一律写 `HH:MM:SS.mmm`。除了口述表，其余有内容才建。
 
-### 2.2 特殊口述记录（`特殊口述记录.csv`，记提前、延后、轻压对白和超长的条目，有内容才建，可复制 `assets/exception-audit-template.csv`）
-- 表头：`例外编号,口述开始时间,例外类型,真实画面开始,真实画面结束,合法空档开始,偏移毫秒,批准来源,理由与画面证据,复核结论`
-- 编号：`EXC_0001`；`例外类型`：`获批提前 / 获批延后补述 / 获批语音轻压对白 / 获批超长画面`。
-  - `获批语音轻压对白` 仅适用于已有明确授权的语音例外。把下一句目标对白的起点填入“合法空档开始”（表示允许轻压的起点），把最大可侵入时长填入“偏移毫秒”，必须为正且短于该对白。旧记录缺边界时重新核对，不代填。实测时只豁免该句开头获准范围内的语音和该处尾部保护量。字幕显示仍不得重叠。未实测不代表实际语音符合例外。
+### 2.1 画面口述表（必填）
 
-### 2.3 关键原声记录（`关键原声记录.csv`，有内容才建，可复制 `assets/sound-audit-template.csv`）
-- 表头：`声音事件编号,开始时间,结束时间,可听事件,仅凭原声能否唯一理解,连续画面证据,需补足的视觉关系,必需文案片段,成稿覆盖时间点,处理结论,复核结论`
-- 编号：`SND_0001`；`成稿覆盖时间点` 填一个或多个口述开始时间 `HH:MM:SS.mmm`（或 `原声已足够`）；校验器自动验证 `关系=逐字片段` 逐字出现在对应口述正文中。
+- 表头：`开始时间,结束时间,口述文案`，也兼容旧的五列格式。
+- 只写画面口述，按开始时间升序，不重复，不和对白的显示时间重叠，不越过节目终点。正文单行，不加分类前缀，句末用自然标点。
 
-### 2.4 修订变更记录（`修订变更记录.csv`，`revision / patch` 模式 Diff 驱动）
+### 2.2 修订变更记录（`修订变更记录.csv`，revision 和 patch 用）
+
 - 表头：`变更编号,变更类型,区间开始,区间结束,旧基线时间范围,新候选时间点,变更内容与画面证据,原稿未录或变更理由,用户批准,复核结论`
-- 编号：`CHG_0001`；`变更类型`：`改写 / 拆分 / 合并 / 新增 / 删除`。未变动旧条由校验器自动核验保真，仅需登记改动、新增或已批准删除的条目。
+- 编号从 `CHG_0001` 起连续。类型为 `改写 / 拆分 / 合并 / 新增 / 删除`。复核结论填“通过”，每一格都要填。
+- “新候选时间点”填改后口述的开始时间，拆分至少填两个，删除填“不适用”。“旧基线时间范围”逐条写出这一行改动、合并或删除的每条旧口述的开始时间，照基线抄，用顿号隔开，不能只写一个大范围。新增填“不适用”。改动过或不见了的旧口述有一条没写到，就不能导出。
+- “用户批准”填“不需要”，删除填“已批准”，什么算批准见 [工程流程](workflow-and-modes.md)。没动的条目不登记，脚本会自己核对。
 
-### 2.5 实测朗读记录（`实测朗读记录.csv`，可选）
+### 2.3 特殊口述记录（`特殊口述记录.csv`，可复制 `assets/exception-audit-template.csv`）
+
+只有用户或委托方事先明确允许提前、大幅延后、轻压对白或超长时才用，桌面版无人值守不用。时限以内的补述不用登记。
+
+- 表头：`例外编号,口述开始时间,例外类型,真实画面开始,真实画面结束,合法空档开始,偏移毫秒,批准来源,理由与画面证据,复核结论`
+- 编号从 `EXC_0001` 起。类型为 `获批提前 / 获批延后补述 / 获批语音轻压对白 / 获批超长画面`。
+- 轻压对白的，“合法空档开始”填下一句目标对白的起点，“偏移毫秒”填最多可压住多久，要为正，并短于该对白。字幕显示时间仍不能重叠。旧记录缺边界时重新核对，不代填。
+
+### 2.4 实测朗读记录（`实测朗读记录.csv`，可复制 `assets/reading-audit-template.csv`）
+
 - 表头：`试读编号,口述开始时间,实测方式,实测开始时间,实测完成时间,备注,复核结论`
-- 编号：`READ_0001`；仅在真实秒表／配音／TTS 全量实测后填写，用以计算有效空隙与前后保护防撞。
+- 编号从 `READ_0001` 起。真的用秒表、配音或 TTS 全量试读过才填。建工程时加 `--with-reading-audit`。
 
-## 3. 交付格式（SRT 主交付 + 可选 LRC）
+以前的工程里若有“关键原声记录.csv”，导出时仍会核对，新工程不用建。
 
-- **SRT**（默认 `<片名>_口述影像.srt`）：主交付格式，UTF-8 BOM，`\r\n` 换行，完整保留并入对白的多行结构，显示时间严格零重叠。
-- **LRC**（可选 `<片名>_口述影像.lrc`，`--no-lrc` 可关闭）：UTF-8 BOM，`[mm:ss.xxx]正文`，多行字幕以中文分号 `；` 连接，不写标题／作者／偏移／结束占位行。
-- **类型标记**：稿子里有对白译文时，两种格式都由脚本给每条加上，共 52 个空格和制表符。SRT 在时间码行末尾，LRC 在时间戳之后。CUE_ROLES 显示口述和译文各多少条，NONE 表示只有口述，没有加标记。
+## 3. 交付格式
 
-## 4. 复核输出
+- **SRT**：`<片名>_口述影像.srt`，UTF-8 带 BOM，Windows 换行，对白保留多行，显示时间不重叠。
+- **LRC**（可选）：UTF-8 带 BOM，`[mm:ss.xxx]正文`，多行字幕用中文分号连接，不写标题、作者和偏移。
+- **类型标记**：稿子里有对白译文时，两种格式都由脚本给每条加上，共 52 个空格和制表符。SRT 在时间码行末尾，LRC 在时间戳之后。
 
-- 在分析笔记第 6 节按模板添加区间，格式如 `| 00:00:00.000--00:00:10.000 | 抽帧核查 | 字幕推演 | 门口换人 | 00:00:06.000 | 00:00:06.500 | 待听音 |`。UNLOGGED_VISUAL_RANGE 列出未登记的时间段，旧工程缺少该节时可按模板补充。只统计声明的时间范围，无法证明实际观看。patch 不推算全片缺口。
-- ESTIMATED_WINDOW_OVERRUNS 保留最终字幕（含译文）预计超出显示时长的总数。ESTIMATED_RISK 将这些条目分成仅超显示窗、需复核、高风险。体检和导出使用同一函数，保护边界取下一条字幕、需避让的对白和节目终点中最早者。仅超窗不等于撞对白。预计侵入 1–500 毫秒需复核，超过 500 毫秒为高风险。只列出有侵入的，按程度取前 20 条（--compact 前 5 条）。体检面向纯口述，导出包含实际朗读的译文。两者使用相同 --ref-cps（默认 7）。估算不阻止写入，也不授权覆盖对白。MEASURED_READING_OCCUPANCY 仅指画面口述实测。
-- SYNC_STATUS=SKIPPED 表示同名副本未更新，工程里的结果仍可用。旧工程无同步指纹时不会自动覆盖已有的未知外部字幕。
+## 4. 导出时打印的内容
+
+- SRT_VERIFIED=1 表示已经写好并回读核对。CUE_ROLES 是口述和译文各多少条，NONE 表示只有口述，没有加标记。
+- UNLOGGED_VISUAL_RANGE 是覆盖表没有登记的时间段。覆盖表的一行像这样：`| 00:00:00.000--00:00:10.000 | 抽帧核查 | 字幕推演 | 门口换人 | | 00:00:06.500 | 待听音 |`。它只统计登记的范围，无法证明实际看过。patch 不统计。
+- ESTIMATED_WINDOW_OVERRUNS 是预计超出显示时长的条数，ESTIMATED_RISK 分为仅超显示窗、需复核（侵入后面内容不超过 500 毫秒）和高风险（超过 500 毫秒）。体检只算口述，导出还算上要朗读的译文。估算不阻止写入，也不代表可以压住对白。
+- MEASURED_READING_OCCUPANCY 只在有实测朗读记录时计算。
+- SYNC_STATUS=SKIPPED 表示原片旁的同名副本没有更新，工程里的结果仍可用。

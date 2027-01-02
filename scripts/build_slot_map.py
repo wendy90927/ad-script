@@ -26,7 +26,7 @@ def slot_pacing_hint(duration_ms: int) -> str:
     if duration_ms < 1800:
         return "短窗·抓核心动作"
     if duration_ms < 3500:
-        return "常规·写清神态与因果"
+        return "常规·先交代场景和关键动作"
     return "长窗·按拍分段或留白"
 
 

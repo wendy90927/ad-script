@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import init_project
 import srt_to_csv
 import validate_and_export as export
-from _common import ROLE_MARKERS, Subtitle, load_srt, role_of, write_srt
+from _common import ROLE_MARKERS, Subtitle, load_srt, load_working_csv, role_of, write_srt
 
 VECTORS = {
     "description": "010010000101101001011001010010000000000100000001",
@@ -31,6 +31,34 @@ def tc(ms):
 
 def srt(*cues):
     return "".join(f"{i}\r\n{tc(a)} --> {tc(b)}{mark}\r\n{text}\r\n\r\n" for i, (a, b, text, mark) in enumerate(cues, 1))
+
+
+class ReadingTests(unittest.TestCase):
+    """文件格式有小毛病时，不能悄悄丢字或丢时间。"""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "文件"
+
+    def read(self, text):
+        self.path.write_text(text, encoding="utf-8")
+        return [(c.start_ms, c.end_ms, c.text, c.role) for c in load_srt(self.path)]
+
+    def test_missing_blank_line(self):
+        a, b, c = (f"00:00:0{i},000 --> 00:00:0{i},900" for i in (1, 2, 3))
+        want = [(1000, 1900, "第一句。", None), (2000, 2900, "第二句。", None), (3000, 3900, "第三句。", None)]
+        for gap in ("\n", "\n \n", "\n\n"):
+            self.assertEqual(self.read(f"1\n{a}\n第一句。{gap}2\n{b}\n第二句。{gap}3\n{c}\n第三句。\n"), want)
+        self.assertEqual(self.read(f"1\n{a}\n第一句。\n{b}\n第二句。\n"), want[:2])   # 后一条没有序号
+        self.assertEqual(self.read(f"1\n{a}\n倒数\n3\n"), [(1000, 1900, "倒数\n3", None)])   # 文字里的数字不动
+        self.assertEqual([x[3] for x in self.read(f"1\n{a}{D}\n第一句。\n2\n{b}{S}\n第二句。\n")], ["description", "subtitle"])
+
+    def test_extra_csv_column(self):
+        def errors(text):
+            self.path.write_text("开始时间,结束时间,口述文案\n" + f"00:00:01.000,00:00:02.000,{text}\n", encoding="utf-8")
+            return load_working_csv(self.path)[1]
+        self.assertIn("第 2 行多了一列，多出的是“小陈进门。”", errors("阿雪开门。,小陈进门。")[0])
+        self.assertEqual(errors('"阿雪开门。,小陈进门。"'), [])
 
 
 class MarkerTests(unittest.TestCase):
@@ -187,6 +215,48 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(result.read_bytes(), (project / "交付" / "短片_口述影像.srt").read_bytes())
         self.assertEqual({p.name for p in project.iterdir()}, {"草稿", "交付"})
         self.assertTrue((draft / "历史备份").is_dir())
+
+    def test_every_changed_old_line_is_listed(self):
+        """大范围的“改写”不能盖住漏掉的旧口述。"""
+        lines = [(1000, 1900, "阿雪推开门。"), (2400, 3100, "小陈放下杯子。"), (4000, 5000, "两人坐下。")]
+        old = self.dialogue("旧稿.srt", *lines)
+        new = (1000, 1900, "阿雪撞开门。")
+
+        def run(mode, cues, *records):
+            project = self.init("--project-mode", mode, "--baseline-srt", old, "--empty-working-csv")
+            self.write_ad(project, *cues)
+            with (project / "修订变更记录.csv").open("a", encoding="utf-8", newline="") as handle:
+                for i, (kind, olds, news, ok) in enumerate(records, 1):
+                    csv.writer(handle).writerow([f"CHG_{i:04d}", kind, "00:00:01.000", "00:00:03.100", olds, news,
+                                                 "动作看错了", "修改要求第 1 条", ok, "通过"])
+            code, _, err = self.run_main(export, "--project-dir", project, "--compact", "--no-lrc",
+                                         "--desktop-result", self.work / "成稿.srt")
+            shutil.rmtree(project)
+            return code, err
+
+        first, second = "00:00:01.000", "00:00:02.400"
+        for mode in ("revision", "patch"):
+            with self.subTest(mode=mode):
+                code, err = run(mode, [new, lines[2]], ("改写", f"{first}--00:00:01.900", first, "不需要"))
+                self.assertEqual(code, 1)
+                self.assertIn("00:00:02.400“小陈放下杯子。”", err)
+                self.assertNotIn("两人坐下", err)
+                # 两条都写上，仍登记为改写：少了一条，要说清是合并还是删除
+                code, err = run(mode, [new, lines[2]], ("改写", f"{first}、{second}", first, "不需要"))
+                self.assertEqual(code, 1)
+                self.assertIn("登记为合并", err)
+                # 登记清楚的照常导出
+                good = (
+                    ([new, *lines[1:]], [("改写", first, first, "不需要")]),
+                    ([new, *lines[1:]], [("改写", "00:00:01,000 --> 00:00:01,900", first, "不需要")]),
+                    ([new, lines[2]], [("改写", first, first, "不需要"), ("删除", second, "不适用", "已批准")]),
+                    ([(1000, 3100, "阿雪撞开门，小陈放下杯子。"), lines[2]], [("合并", f"{first}、{second}", first, "不需要")]),
+                    ([(1000, 1400, "门开了。"), (1500, 1900, "阿雪进来。"), *lines[1:]],
+                     [("拆分", first, f"{first}、00:00:01.500", "不需要")]),
+                )
+                for cues, records in good:
+                    code, err = run(mode, cues, *records)
+                    self.assertEqual(code, 0, err)
 
     def test_unmarked_revision_as_before(self):
         original = self.dialogue("原对白.srt", LINE)

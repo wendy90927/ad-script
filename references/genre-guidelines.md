@@ -1,6 +1,6 @@
 # 片型与场景
 
-初始化时按实际片型传 --genre，可选 drama、animation、documentary，不传会按剧情片处理。下面是写作策略，可按场景交叉使用。
+初始化时的 --genre 只在制作进度里记下片型，可选 drama、animation、documentary，不传记为剧情片。写法看下面的表，可按场景交叉使用。
 
 | 类型 | 选择和节奏 |
 | --- | --- |

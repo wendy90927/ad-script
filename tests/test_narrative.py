@@ -69,6 +69,35 @@ class NarrativeTests(unittest.TestCase):
         self.assertEqual(heard(["两人走来。", "大字，刘培强，就是年轻人。", "刘培强蹲下。"]), [])
         self.assertEqual(heard(["两人走来。", "刘培强蹲下。"], ["我带培强来看你们"]), [])
 
+    def test_first_heard_cell_with_remarks(self):
+        def check(cell, lines=("沈默走来。", "两人坐下。")):
+            stats = {}
+            row = f"## 1. 人物与称谓表\n| 沈默 | {cell} | | | | |\n"
+            return narrative_checks(track(*lines), [], row, stats=stats)["称谓与点名"], stats
+        # 时间后面带说明的，一样要核对
+        for cell in ("00:00:02.000", "00:00:02.000（同事叫出名字）", "约 00:00:02", "00:00:02,000"):
+            self.assertIn("提前使用", check(cell)[0][0][1], cell)
+        # 没有名字的人填“无”，不核对。前文点过名的人填零点，不提示“还没听到”
+        self.assertEqual(check("无")[0], [])
+        self.assertEqual(check("00:00:00.000（前文已点名）")[0], [])
+        self.assertTrue(check("00:00:01.000", ("两人坐下。", "沈默走来。"))[0])
+
+    def test_notes_template_matches_the_readers(self):
+        """体检和导出按标题找表，模板改了标题或列数，这里要先报错。以前的笔记序号不同，也要认。"""
+        template = (Path(__file__).resolve().parents[1]/"assets/notes-template.md").read_text(encoding="utf-8")
+        head = next(r for r in template.splitlines() if r.startswith("| 起止 "))
+        row = "| 00:00:00.000--00:00:04.000 | 抽帧核查 | 未听 | 〔开关〕 | | | |"
+        self.assertEqual(head.count("|"), row.count("|"))
+        people = next(r for r in template.splitlines() if r.startswith("| 核准称谓 | 听众"))
+        self.assertEqual([c.strip() for c in people.split("|")][5], "尚未揭示前称谓／片内别名")
+        filled = template.replace(head, head+"\n| --- | --- | --- | --- | --- | --- | --- |\n"+row)
+        for notes in (filled, filled.replace("## 5. 覆盖", "## 6. 覆盖")):
+            self.assertIn("开关", narrative_checks(track("他进门。"), [], notes)["关键事件用词"][0][1])
+            with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+                (Path(tmp)/"分析笔记.md").write_text(notes, encoding="utf-8")
+                report_visual_coverage(Path(tmp), 4000, "new")
+            self.assertIn("VISUAL_RANGE_LOG=1", out.getvalue())
+
     def test_empty_or_bad_notes_are_nonfatal(self):
         self.assertFalse(any(narrative_checks([], [], NOTES.split("## 6")[0]).values()))
         g = narrative_checks([], [], NOTES.replace("00:00:00.750", "无"))

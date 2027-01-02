@@ -52,6 +52,7 @@ from _common import (  # noqa: E402
     ms_to_lrc,
     ms_to_srt,
     ms_to_timecode,
+    notes_section,
     was_watched,
     timing_risks, risk_summary, work_dir,
     DEFAULT_LINT_REF_CPS,
@@ -697,6 +698,8 @@ def validate_revision_changes(
 
     by_start = {item.start_ms: item for item in descriptions}
     changed_new_starts = {item.start_ms for item in changed_new}
+    changed_old_starts = {item.start_ms for item in changed_old}
+    claimed_old: set[int] = set()   # 变更记录里逐条写到的旧口述
     old_covering_ranges: list[tuple[int, int]] = []
     referenced_new: Counter[int] = Counter()
     seen_ids: set[str] = set()
@@ -742,6 +745,16 @@ def validate_revision_changes(
             if change_type in {"改写", "拆分", "合并", "删除"}:
                 old_covering_ranges.append((range_start, range_end))
 
+        old_refs: set[int] = set()
+        if change_type != "新增":
+            for rt in extract_timecode_refs(values["旧基线时间范围"].replace(",", ".")):
+                try:
+                    old_refs.add(timecode_to_ms(rt))
+                except ValueError as error:
+                    errors.append(f"修订变更记录第 {row_number} 行旧基线时间范围 {rt}：{error}")
+            old_refs &= changed_old_starts
+            claimed_old |= old_refs
+
         if change_type == "删除":
             if values["新候选时间点"] != "不适用":
                 errors.append(f"修订变更记录第 {row_number} 行：删除类型的新候选时间点须填“不适用”")
@@ -751,6 +764,11 @@ def validate_revision_changes(
             ref_texts = extract_timecode_refs(values["新候选时间点"])
             if not ref_texts:
                 errors.append(f"修订变更记录第 {row_number} 行：{change_type}须列出至少一个新候选开始时间 HH:MM:SS.mmm")
+            if change_type == "改写" and len(old_refs) > len(set(ref_texts)):
+                errors.append(
+                    f"修订变更记录第 {row_number} 行：写了 {len(old_refs)} 条旧口述，改后只有 {len(set(ref_texts))} 条。"
+                    "并成一条的登记为合并，删掉的另记一行删除"
+                )
             if change_type == "拆分" and len(set(ref_texts)) < 2:
                 errors.append(f"修订变更记录第 {row_number} 行：拆分类型至少须对应 2 个新候选时间点")
             if change_type == "新增" and values["旧基线时间范围"] != "不适用":
@@ -780,6 +798,7 @@ def validate_revision_changes(
         if values["复核结论"] != "通过":
             errors.append(f"修订变更记录第 {row_number} 行：复核结论必须为“通过”")
 
+    unclaimed: list[Subtitle] = []
     for old_item in changed_old:
         covered = any(
             (r_start <= old_item.start_ms < old_item.end_ms <= r_end if project_mode == "patch"
@@ -792,6 +811,14 @@ def validate_revision_changes(
                 f"旧基线条目 [{ms_to_timecode(old_item.start_ms)}--{ms_to_timecode(old_item.end_ms)}]"
                 f"“{old_item.text[:24]}”发生变动或缺失，但未在修订变更记录中声明{scope_hint}"
             )
+        elif old_item.start_ms not in claimed_old:
+            unclaimed.append(old_item)
+    if unclaimed:
+        errors.append(
+            f"有 {len(unclaimed)} 条旧口述改动过或不见了，变更记录没有逐条写到："
+            + "；".join(f"{ms_to_timecode(item.start_ms)}“{item.text[:16]}”" for item in unclaimed)
+            + "。漏掉的补回稿子；确实改过的，把它的开始时间写进对应那行的“旧基线时间范围”"
+        )
 
     for new_item in changed_new:
         count = referenced_new[new_item.start_ms]
@@ -1007,7 +1034,7 @@ def report_visual_coverage(root: Path | None, end_ms: int, mode: str) -> None:
     except (OSError, UnicodeError):
         print("VISUAL_RANGE_LOG=UNREADABLE")
         return
-    section = body.partition("## 6. 覆盖与关键事件")[2].split("\n## ", 1)[0]
+    section = notes_section(body, "覆盖与关键事件")
     spans = []
     for row in section.splitlines():
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
